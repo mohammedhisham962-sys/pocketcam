@@ -143,6 +143,7 @@
     minZoom: 1.0,
     maxZoom: 4.0,
     micEnabled: true,
+    remoteControlSupported: true,
     remoteControlEnabled: false,
   };
   let zoomDebounceTimer = null;
@@ -208,9 +209,10 @@
     els.torchBtn.classList.toggle('active', !isScreen && Boolean(cameraState.torchEnabled));
     els.torchLabel.textContent = !isScreen && cameraState.torchEnabled ? 'Flash On' : 'Flash Off';
 
-    els.remoteTouchDock.hidden = !isScreen;
-    const rcReady = Boolean(cameraState.remoteControlEnabled);
-    els.remoteTouchHint.hidden = !isScreen || rcReady;
+    const rcSupported = cameraState.remoteControlSupported !== false;
+    els.remoteTouchDock.hidden = !isScreen || !rcSupported;
+    const rcReady = rcSupported && Boolean(cameraState.remoteControlEnabled);
+    els.remoteTouchHint.hidden = !isScreen || !rcSupported || rcReady;
     els.remoteTextInput.disabled = !rcReady;
     els.remoteTextSendBtn.disabled = !rcReady;
     document.querySelectorAll('[data-nav]').forEach((btn) => {

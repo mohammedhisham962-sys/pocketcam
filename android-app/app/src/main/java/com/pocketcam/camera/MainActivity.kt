@@ -15,7 +15,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
-import android.provider.Settings
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
@@ -27,14 +26,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.pocketcam.camera.databinding.ActivityMainBinding
 import com.pocketcam.camera.model.CameraLens
 import com.pocketcam.camera.model.ConnectionStatus
 import com.pocketcam.camera.model.StreamSource
 import com.pocketcam.camera.model.StreamState
 import com.pocketcam.camera.service.CameraStreamService
-import com.pocketcam.camera.service.RemoteControlAccessibilityService
+import com.pocketcam.camera.service.RemoteTouchBridge
 import com.pocketcam.camera.util.Prefs
 import com.pocketcam.camera.util.QrGenerator
 import kotlinx.coroutines.Job
@@ -559,10 +557,18 @@ class MainActivity : AppCompatActivity() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val unrestricted = pm.isIgnoringBatteryOptimizations(packageName)
         binding.btnBatteryUnrestricted.visibility = if (unrestricted) View.GONE else View.VISIBLE
+        if (!RemoteTouchBridge.isSupported()) {
+            binding.btnBatteryUnrestricted.text = "Set Battery → Unrestricted (Fixes Minimized Drops)"
+        }
     }
 
     private fun refreshRemoteTouchBanner() {
-        val enabled = RemoteControlAccessibilityService.isServiceActive()
+        if (!RemoteTouchBridge.isSupported()) {
+            binding.btnRemoteTouchSetup.visibility = View.GONE
+            return
+        }
+        binding.btnRemoteTouchSetup.visibility = View.VISIBLE
+        val enabled = RemoteTouchBridge.isActive()
         if (enabled) {
             binding.btnRemoteTouchSetup.text = "Remote Touch Control Active ✓"
             binding.btnRemoteTouchSetup.setTextColor(ContextCompat.getColor(this, R.color.status_live))
@@ -575,46 +581,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showRemoteTouchSetupDialog() {
-        if (RemoteControlAccessibilityService.isServiceActive()) {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            return
-        }
-        MaterialAlertDialogBuilder(this)
-            .setTitle("Enable Remote Touch Control")
-            .setMessage(
-                "To tap, swipe, and type from your laptop during Screen Share:\n\n" +
-                    "1. On Android 13/14+, first open App Info → tap the 3 dots (⋮) top-right → tap \"Allow restricted settings\".\n\n" +
-                    "2. Then open Accessibility → tap \"PocketCam Remote Touch\" → turn it ON."
-            )
-            .setPositiveButton("Open Accessibility") { _, _ ->
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-            .setNeutralButton("1. Open App Info") { _, _ ->
-                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                    data = Uri.parse("package:$packageName")
-                }
-                startActivity(intent)
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        RemoteTouchBridge.openRemoteTouchSetup(this)
     }
 
     private fun requestBatteryExemption() {
-        try {
-            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:$packageName")
-            }
-            startActivity(intent)
-        } catch (_: Exception) {
-            try {
-                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-            } catch (_: Exception) {
-                Toast.makeText(
-                    this,
-                    "Open Settings -> Apps -> PocketCam -> Battery -> Unrestricted",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
+        RemoteTouchBridge.openBatterySettings(this)
     }
 }
