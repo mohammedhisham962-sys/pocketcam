@@ -184,12 +184,15 @@
   function applyCameraStatus(status) {
     cameraState = { ...cameraState, ...status };
 
+    const isScreen = cameraState.source === 'screen';
     const isBack = cameraState.lens !== 'front';
-    els.lensChip.textContent = isBack ? 'Back Camera' : 'Front Camera';
+    els.lensChip.textContent = isScreen ? 'Screen Share' : isBack ? 'Back Camera' : 'Front Camera';
 
-    els.torchBtn.disabled = !cameraState.hasFlash;
-    els.torchBtn.classList.toggle('active', Boolean(cameraState.torchEnabled));
-    els.torchLabel.textContent = cameraState.torchEnabled ? 'Flash On' : 'Flash Off';
+    els.switchCamBtn.disabled = isScreen;
+    els.zoomSlider.disabled = isScreen;
+    els.torchBtn.disabled = isScreen || !cameraState.hasFlash;
+    els.torchBtn.classList.toggle('active', !isScreen && Boolean(cameraState.torchEnabled));
+    els.torchLabel.textContent = !isScreen && cameraState.torchEnabled ? 'Flash On' : 'Flash Off';
 
     els.micIcon.textContent = cameraState.micEnabled ? '🎙️' : '🔇';
     els.micLabel.textContent = cameraState.micEnabled ? 'Cam Mic On' : 'Cam Mic Muted';

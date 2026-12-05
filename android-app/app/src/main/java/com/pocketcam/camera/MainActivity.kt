@@ -1,6 +1,7 @@
 package com.pocketcam.camera
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -8,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -26,6 +28,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.pocketcam.camera.databinding.ActivityMainBinding
 import com.pocketcam.camera.model.CameraLens
 import com.pocketcam.camera.model.ConnectionStatus
+import com.pocketcam.camera.model.StreamSource
 import com.pocketcam.camera.model.StreamState
 import com.pocketcam.camera.service.CameraStreamService
 import com.pocketcam.camera.util.Prefs
@@ -47,19 +50,67 @@ class MainActivity : AppCompatActivity() {
     private var blackoutActive = false
     private var savedBrightness: Float = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
 
+    private var selectedSource: StreamSource = StreamSource.CAMERA
+    private var pendingActionSource: StreamSource = StreamSource.CAMERA
+    private var pendingSwitchWhileLive = false
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
-        val camOk = grants[Manifest.permission.CAMERA] == true || hasPermission(Manifest.permission.CAMERA)
-        val micOk = grants[Manifest.permission.RECORD_AUDIO] == true || hasPermission(Manifest.permission.RECORD_AUDIO)
-        if (camOk && micOk) {
-            beginStreamingFromInputs()
-        } else {
+        val micOk = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            hasPermission(Manifest.permission.RECORD_AUDIO)
+        val camOk = grants[Manifest.permission.CAMERA] == true ||
+            hasPermission(Manifest.permission.CAMERA)
+
+        if (!micOk) {
             Toast.makeText(
                 this,
-                "Camera and Microphone permissions are required to stream.",
+                "Microphone permission is required for PocketCam.",
                 Toast.LENGTH_LONG
             ).show()
+            return@registerForActivityResult
+        }
+
+        if (pendingActionSource == StreamSource.CAMERA && !camOk) {
+            Toast.makeText(
+                this,
+                "Camera permission is required for Camera Mode.",
+                Toast.LENGTH_LONG
+            ).show()
+            val currentSource = streamService?.state?.value?.source
+            if (isStreamActive() && currentSource != null) {
+                selectedSource = currentSource
+                updateSourceButtonsUI()
+            }
+            return@registerForActivityResult
+        }
+
+        proceedAfterPermissions()
+    }
+
+    private val screenCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val data = result.data!!
+            if (isStreamActive()) {
+                val intent = Intent(this, CameraStreamService::class.java).apply {
+                    action = CameraStreamService.ACTION_SWITCH_SOURCE
+                    putExtra(CameraStreamService.EXTRA_SOURCE, "screen")
+                    putExtra(CameraStreamService.EXTRA_PROJECTION_DATA, data)
+                }
+                ContextCompat.startForegroundService(this, intent)
+            } else {
+                startStreamService(StreamSource.SCREEN, data)
+            }
+        } else {
+            Toast.makeText(this, "Screen sharing permission was cancelled.", Toast.LENGTH_SHORT).show()
+            // Restore toggle highlight to active source if streaming
+            val currentSource = streamService?.state?.value?.source
+            if (isStreamActive() && currentSource != null) {
+                selectedSource = currentSource
+                updateSourceButtonsUI()
+            }
         }
     }
 
@@ -87,6 +138,7 @@ class MainActivity : AppCompatActivity() {
 
         initInputs()
         setupListeners()
+        updateSourceButtonsUI()
     }
 
     override fun onStart() {
@@ -127,6 +179,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
+        binding.btnSourceCamera.setOnClickListener {
+            selectedSource = StreamSource.CAMERA
+            updateSourceButtonsUI()
+            if (isStreamActive() && streamService?.state?.value?.source != StreamSource.CAMERA) {
+                requestPermissionsFor(StreamSource.CAMERA, switchWhileLive = true)
+            }
+        }
+
+        binding.btnSourceScreen.setOnClickListener {
+            selectedSource = StreamSource.SCREEN
+            updateSourceButtonsUI()
+            if (isStreamActive() && streamService?.state?.value?.source != StreamSource.SCREEN) {
+                requestPermissionsFor(StreamSource.SCREEN, switchWhileLive = true)
+            }
+        }
+
         binding.btnRegenerateRoom.setOnClickListener {
             val newId = Prefs.generateRoomId()
             binding.etRoomId.setText(newId)
@@ -145,13 +213,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnToggleStream.setOnClickListener {
-            val st = streamService?.state?.value
-            val active = st != null && (st.status == ConnectionStatus.LIVE || st.status == ConnectionStatus.CONNECTING)
-            if (active) {
+            if (isStreamActive()) {
                 streamService?.stopStreaming()
                 exitBlackoutMode()
             } else {
-                requestPermissionsAndStart()
+                requestPermissionsFor(selectedSource, switchWhileLive = false)
             }
         }
 
@@ -192,31 +258,35 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun hasPermission(permission: String): Boolean =
-        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+    private fun isStreamActive(): Boolean {
+        val st = streamService?.state?.value ?: return false
+        return st.status == ConnectionStatus.LIVE || st.status == ConnectionStatus.CONNECTING
+    }
 
-    private fun requestPermissionsAndStart() {
-        val missing = mutableListOf<String>()
-        if (!hasPermission(Manifest.permission.CAMERA)) {
-            missing.add(Manifest.permission.CAMERA)
-        }
-        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
-            missing.add(Manifest.permission.RECORD_AUDIO)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
-        ) {
-            missing.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-
-        if (missing.isEmpty()) {
-            beginStreamingFromInputs()
-        } else {
-            permissionLauncher.launch(missing.toTypedArray())
+    private fun updateSourceButtonsUI() {
+        val isScreen = selectedSource == StreamSource.SCREEN
+        binding.btnSourceCamera.backgroundTintList = ContextCompat.getColorStateList(
+            this,
+            if (!isScreen) R.color.accent_blue else android.R.color.transparent
+        )
+        binding.btnSourceScreen.backgroundTintList = ContextCompat.getColorStateList(
+            this,
+            if (isScreen) R.color.accent_blue else android.R.color.transparent
+        )
+        if (!isStreamActive()) {
+            binding.btnToggleStream.text = if (isScreen) "Start Screen Share" else "Start Camera Stream"
+            binding.tvPlaceholderHint.text = if (isScreen) {
+                "Tap Start Screen Share to broadcast your phone screen & mic"
+            } else {
+                "Tap Start Camera Stream to broadcast live video & audio"
+            }
         }
     }
 
-    private fun beginStreamingFromInputs() {
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun validateConfigInputs(): Boolean {
         val rawServer = binding.etServerUrl.text?.toString()?.trim().orEmpty()
         val roomId = binding.etRoomId.text?.toString()?.trim().orEmpty()
         val pinEnabled = binding.switchPinEnabled.isChecked
@@ -229,7 +299,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_LONG
             ).show()
             binding.etServerUrl.requestFocus()
-            return
+            return false
         }
         if (!Regex("^[a-zA-Z0-9_-]{3,48}$").matches(roomId)) {
             Toast.makeText(
@@ -238,18 +308,70 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_LONG
             ).show()
             binding.etRoomId.requestFocus()
-            return
+            return false
         }
         if (pinEnabled && pin.length < 4) {
             Toast.makeText(this, "Enter at least a 4-digit PIN (or disable PIN lock).", Toast.LENGTH_LONG).show()
             binding.etPin.requestFocus()
-            return
+            return false
         }
 
         Prefs.setServerUrl(this, rawServer)
         Prefs.setRoomId(this, roomId)
         Prefs.setPinEnabled(this, pinEnabled)
         if (pin.isNotEmpty()) Prefs.setPin(this, pin)
+        return true
+    }
+
+    private fun requestPermissionsFor(source: StreamSource, switchWhileLive: Boolean) {
+        if (!switchWhileLive && !validateConfigInputs()) return
+
+        pendingActionSource = source
+        pendingSwitchWhileLive = switchWhileLive
+
+        val missing = mutableListOf<String>()
+        if (source == StreamSource.CAMERA && !hasPermission(Manifest.permission.CAMERA)) {
+            missing.add(Manifest.permission.CAMERA)
+        }
+        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            missing.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        if (missing.isEmpty()) {
+            proceedAfterPermissions()
+        } else {
+            permissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    private fun proceedAfterPermissions() {
+        if (pendingActionSource == StreamSource.SCREEN) {
+            val projectionManager =
+                getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            screenCaptureLauncher.launch(projectionManager.createScreenCaptureIntent())
+        } else {
+            if (pendingSwitchWhileLive && isStreamActive()) {
+                val intent = Intent(this, CameraStreamService::class.java).apply {
+                    action = CameraStreamService.ACTION_SWITCH_SOURCE
+                    putExtra(CameraStreamService.EXTRA_SOURCE, "camera")
+                }
+                ContextCompat.startForegroundService(this, intent)
+            } else {
+                startStreamService(StreamSource.CAMERA, null)
+            }
+        }
+    }
+
+    private fun startStreamService(source: StreamSource, projectionData: Intent?) {
+        val rawServer = binding.etServerUrl.text?.toString()?.trim().orEmpty()
+        val roomId = binding.etRoomId.text?.toString()?.trim().orEmpty()
+        val pinEnabled = binding.switchPinEnabled.isChecked
+        val pin = binding.etPin.text?.toString()?.trim().orEmpty()
 
         val serviceIntent = Intent(this, CameraStreamService::class.java).apply {
             action = CameraStreamService.ACTION_START
@@ -257,6 +379,13 @@ class MainActivity : AppCompatActivity() {
             putExtra(CameraStreamService.EXTRA_ROOM_ID, roomId)
             putExtra(CameraStreamService.EXTRA_PIN, pin)
             putExtra(CameraStreamService.EXTRA_PIN_ENABLED, pinEnabled)
+            putExtra(
+                CameraStreamService.EXTRA_SOURCE,
+                if (source == StreamSource.SCREEN) "screen" else "camera"
+            )
+            if (projectionData != null) {
+                putExtra(CameraStreamService.EXTRA_PROJECTION_DATA, projectionData)
+            }
         }
         ContextCompat.startForegroundService(this, serviceIntent)
     }
@@ -291,18 +420,28 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderState(state: StreamState, service: CameraStreamService) {
         val isActive = state.status == ConnectionStatus.LIVE || state.status == ConnectionStatus.CONNECTING
+        val isScreen = state.source == StreamSource.SCREEN
 
         if (isActive) {
-            ensureRendererAttached(service)
-            binding.previewPlaceholder.visibility = View.GONE
-            binding.btnToggleStream.text = "Stop Camera Stream"
+            selectedSource = state.source
+            updateSourceButtonsUI()
+            if (isScreen) {
+                service.detachLocalRenderer(binding.localSurfaceView)
+                binding.previewPlaceholder.visibility = View.VISIBLE
+                binding.tvPlaceholderHint.text =
+                    "Sharing your phone screen live.\nYou can minimize this app or open any app now."
+            } else {
+                ensureRendererAttached(service)
+                binding.previewPlaceholder.visibility = View.GONE
+            }
+            binding.btnToggleStream.text = if (isScreen) "Stop Screen Share" else "Stop Camera Stream"
             binding.btnToggleStream.backgroundTintList =
                 ContextCompat.getColorStateList(this, R.color.status_danger)
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             service.detachLocalRenderer(binding.localSurfaceView)
             binding.previewPlaceholder.visibility = View.VISIBLE
-            binding.btnToggleStream.text = "Start Camera Stream"
+            updateSourceButtonsUI()
             binding.btnToggleStream.backgroundTintList =
                 ContextCompat.getColorStateList(this, R.color.accent_blue)
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -328,16 +467,20 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.tvLensBadge.text = if (state.lens == CameraLens.BACK) "BACK LENS" else "FRONT LENS"
+        binding.tvLensBadge.text = when {
+            isScreen -> "SCREEN SHARE"
+            state.lens == CameraLens.BACK -> "BACK LENS"
+            else -> "FRONT LENS"
+        }
         binding.tvViewerCountBadge.text = "${state.viewerCount} watching"
         binding.tvBlackoutStatus.text = "Live • ${state.roomId} • ${state.viewerCount} watching"
 
-        binding.btnFlipCamera.isEnabled = isActive
-        binding.btnTorch.isEnabled = isActive && state.hasFlash
+        binding.btnFlipCamera.isEnabled = isActive && !isScreen
+        binding.btnTorch.isEnabled = isActive && !isScreen && state.hasFlash
         binding.btnTorch.text = if (state.torchEnabled) "Flash On" else "Flash"
         binding.btnMic.isEnabled = isActive
         binding.btnMic.text = if (state.micEnabled) "Mic On" else "Mic Muted"
-        binding.btnBlackout.isEnabled = isActive
+        binding.btnBlackout.isEnabled = isActive && !isScreen
 
         // Lock config inputs while streaming
         binding.etServerUrl.isEnabled = !isActive

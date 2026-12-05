@@ -12,8 +12,14 @@ enum class CameraLens {
     FRONT
 }
 
+enum class StreamSource {
+    CAMERA,
+    SCREEN
+}
+
 data class StreamState(
     val status: ConnectionStatus = ConnectionStatus.OFFLINE,
+    val source: StreamSource = StreamSource.CAMERA,
     val serverUrl: String = "",
     val roomId: String = "",
     val viewerUrl: String = "",

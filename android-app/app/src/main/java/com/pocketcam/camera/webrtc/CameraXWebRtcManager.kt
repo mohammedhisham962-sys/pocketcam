@@ -1,12 +1,17 @@
 package com.pocketcam.camera.webrtc
 
 import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjection
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.DisplayMetrics
 import android.util.Log
 import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
+import android.view.WindowManager
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
@@ -17,6 +22,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.pocketcam.camera.model.CameraLens
+import com.pocketcam.camera.model.StreamSource
 import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.AudioSource
@@ -32,6 +38,7 @@ import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
+import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
@@ -42,6 +49,8 @@ import org.webrtc.audio.JavaAudioDeviceModule
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 class CameraXWebRtcManager(
     private val context: Context,
@@ -50,6 +59,7 @@ class CameraXWebRtcManager(
 ) {
     interface Callbacks {
         fun onCameraStateUpdated(
+            source: StreamSource,
             lens: CameraLens,
             torchEnabled: Boolean,
             hasFlash: Boolean,
@@ -61,6 +71,7 @@ class CameraXWebRtcManager(
         fun onSendSignal(viewerId: String, payload: JSONObject)
         fun onRemoteControlCommand(viewerId: String, command: JSONObject)
         fun onViewerDataChannelOpen(viewerId: String)
+        fun onScreenProjectionStopped()
         fun onError(message: String)
     }
 
@@ -79,7 +90,11 @@ class CameraXWebRtcManager(
     private val peers = ConcurrentHashMap<String, PeerSession>()
 
     private var peerConnectionFactory: PeerConnectionFactory? = null
-    private var surfaceTextureHelper: SurfaceTextureHelper? = null
+    private var cameraTextureHelper: SurfaceTextureHelper? = null
+    private var screenTextureHelper: SurfaceTextureHelper? = null
+    private var screenCapturer: ScreenCapturerAndroid? = null
+    private var stoppingScreenIntentionally = false
+
     private var videoSource: VideoSource? = null
     private var audioSource: AudioSource? = null
     private var localVideoTrack: VideoTrack? = null
@@ -92,6 +107,7 @@ class CameraXWebRtcManager(
     private var orientationListener: OrientationEventListener? = null
     private var lastTargetRotation: Int = Surface.ROTATION_0
 
+    private var currentSource: StreamSource = StreamSource.CAMERA
     private var currentLens: CameraLens = CameraLens.BACK
     private var torchEnabled: Boolean = false
     private var hasFlash: Boolean = false
@@ -106,7 +122,10 @@ class CameraXWebRtcManager(
         PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
     )
 
-    fun startCapture() {
+    fun startCapture(
+        initialSource: StreamSource = StreamSource.CAMERA,
+        projectionData: Intent? = null
+    ) {
         if (started) return
         started = true
 
@@ -131,11 +150,7 @@ class CameraXWebRtcManager(
 
         val factory = peerConnectionFactory ?: return
 
-        surfaceTextureHelper = SurfaceTextureHelper.create("PocketCamCapture", eglBase.eglBaseContext)
         videoSource = factory.createVideoSource(false)
-        surfaceTextureHelper?.startListening { frame ->
-            videoSource?.capturerObserver?.onFrameCaptured(frame)
-        }
         localVideoTrack = factory.createVideoTrack("pocketcam-video", videoSource).apply {
             setEnabled(true)
         }
@@ -150,32 +165,164 @@ class CameraXWebRtcManager(
             setEnabled(micEnabled)
         }
 
-        attachedRenderer?.let { renderer ->
-            localVideoTrack?.addSink(renderer)
-            renderer.setMirror(currentLens == CameraLens.FRONT)
+        if (initialSource == StreamSource.SCREEN && projectionData != null) {
+            switchToScreen(projectionData)
+        } else {
+            switchToCamera()
         }
+    }
 
-        orientationListener = object : OrientationEventListener(context.applicationContext) {
-            override fun onOrientationChanged(orientation: Int) {
-                if (orientation == ORIENTATION_UNKNOWN) return
-                val rotation = when {
-                    orientation >= 315 || orientation < 45 -> Surface.ROTATION_0
-                    orientation in 45..134 -> Surface.ROTATION_270
-                    orientation in 135..224 -> Surface.ROTATION_180
-                    else -> Surface.ROTATION_90
-                }
-                if (rotation != lastTargetRotation) {
-                    lastTargetRotation = rotation
-                    runOnMain {
-                        activePreview?.targetRotation = rotation
-                    }
+    fun switchToCamera() {
+        runOnMain {
+            if (!started) return@runOnMain
+            stopScreenCaptureInternal()
+            currentSource = StreamSource.CAMERA
+
+            if (cameraTextureHelper == null) {
+                cameraTextureHelper = SurfaceTextureHelper.create("PocketCamCapture", eglBase.eglBaseContext)
+                cameraTextureHelper?.startListening { frame ->
+                    videoSource?.capturerObserver?.onFrameCaptured(frame)
                 }
             }
-        }.apply {
-            if (canDetectOrientation()) enable()
+
+            attachedRenderer?.let { renderer ->
+                localVideoTrack?.removeSink(renderer)
+                localVideoTrack?.addSink(renderer)
+                renderer.setMirror(currentLens == CameraLens.FRONT)
+            }
+
+            if (orientationListener == null) {
+                orientationListener = object : OrientationEventListener(context.applicationContext) {
+                    override fun onOrientationChanged(orientation: Int) {
+                        if (orientation == ORIENTATION_UNKNOWN) return
+                        val rotation = when {
+                            orientation >= 315 || orientation < 45 -> Surface.ROTATION_0
+                            orientation in 45..134 -> Surface.ROTATION_270
+                            orientation in 135..224 -> Surface.ROTATION_180
+                            else -> Surface.ROTATION_90
+                        }
+                        if (rotation != lastTargetRotation) {
+                            lastTargetRotation = rotation
+                            runOnMain {
+                                activePreview?.targetRotation = rotation
+                            }
+                        }
+                    }
+                }.apply {
+                    if (canDetectOrientation()) enable()
+                }
+            } else {
+                orientationListener?.let { if (it.canDetectOrientation()) it.enable() }
+            }
+
+            bindCamera()
+        }
+    }
+
+    fun switchToScreen(projectionData: Intent) {
+        runOnMain {
+            if (!started) return@runOnMain
+            stopCameraCaptureInternal()
+            stopScreenCaptureInternal()
+
+            currentSource = StreamSource.SCREEN
+            torchEnabled = false
+            hasFlash = false
+            minZoom = 1.0f
+            maxZoom = 1.0f
+            zoomRatio = 1.0f
+
+            attachedRenderer?.let { localVideoTrack?.removeSink(it) }
+
+            val helper = SurfaceTextureHelper.create("PocketCamScreen", eglBase.eglBaseContext)
+            screenTextureHelper = helper
+
+            stoppingScreenIntentionally = false
+            val capturer = ScreenCapturerAndroid(
+                projectionData,
+                object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        if (!stoppingScreenIntentionally) {
+                            runOnMain {
+                                callbacks.onScreenProjectionStopped()
+                            }
+                        }
+                    }
+                }
+            )
+            screenCapturer = capturer
+
+            try {
+                capturer.initialize(helper, context.applicationContext, videoSource?.capturerObserver)
+                val (width, height) = computeScreenCaptureSize()
+                capturer.startCapture(width, height, 30)
+                notifyCameraState()
+            } catch (e: Exception) {
+                Log.e("PocketCamWebRTC", "Screen capture start failed", e)
+                stopScreenCaptureInternal()
+                callbacks.onError("Failed to start screen sharing: ${e.message}")
+            }
+        }
+    }
+
+    private fun computeScreenCaptureSize(): Pair<Int, Int> {
+        val metrics = DisplayMetrics()
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.currentWindowMetrics.bounds
+            metrics.widthPixels = bounds.width()
+            metrics.heightPixels = bounds.height()
+        } else {
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
         }
 
-        bindCamera()
+        val rawW = max(2, metrics.widthPixels)
+        val rawH = max(2, metrics.heightPixels)
+        val maxLongSide = 1280.0
+        val longSide = max(rawW, rawH).toDouble()
+        val scale = if (longSide > maxLongSide) maxLongSide / longSide else 1.0
+
+        val evenW = ((rawW * scale).roundToInt().coerceAtLeast(2)) and -2
+        val evenH = ((rawH * scale).roundToInt().coerceAtLeast(2)) and -2
+        return evenW to evenH
+    }
+
+    private fun stopCameraCaptureInternal() {
+        orientationListener?.disable()
+        try {
+            cameraProvider?.unbindAll()
+        } catch (_: Exception) {
+        }
+        activeCamera = null
+        activePreview = null
+        try {
+            cameraTextureHelper?.stopListening()
+            cameraTextureHelper?.dispose()
+        } catch (_: Exception) {
+        }
+        cameraTextureHelper = null
+    }
+
+    private fun stopScreenCaptureInternal() {
+        val capturer = screenCapturer
+        screenCapturer = null
+        if (capturer != null) {
+            stoppingScreenIntentionally = true
+            try {
+                capturer.stopCapture()
+            } catch (_: Exception) {
+            }
+            try {
+                capturer.dispose()
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            screenTextureHelper?.dispose()
+        } catch (_: Exception) {
+        }
+        screenTextureHelper = null
     }
 
     fun updateIceServers(iceServersJson: JSONArray) {
@@ -204,11 +351,19 @@ class CameraXWebRtcManager(
     }
 
     fun attachLocalRenderer(renderer: SurfaceViewRenderer) {
-        if (attachedRenderer === renderer) return
+        if (attachedRenderer === renderer) {
+            if (currentSource == StreamSource.CAMERA) {
+                localVideoTrack?.removeSink(renderer)
+                localVideoTrack?.addSink(renderer)
+            }
+            return
+        }
         attachedRenderer?.let { prev -> localVideoTrack?.removeSink(prev) }
         attachedRenderer = renderer
-        renderer.setMirror(currentLens == CameraLens.FRONT)
-        localVideoTrack?.addSink(renderer)
+        if (currentSource == StreamSource.CAMERA) {
+            renderer.setMirror(currentLens == CameraLens.FRONT)
+            localVideoTrack?.addSink(renderer)
+        }
     }
 
     fun detachLocalRenderer(renderer: SurfaceViewRenderer) {
@@ -219,9 +374,10 @@ class CameraXWebRtcManager(
     }
 
     private fun bindCamera() {
+        if (!started || currentSource != StreamSource.CAMERA) return
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener({
-            if (!started) return@addListener
+            if (!started || currentSource != StreamSource.CAMERA) return@addListener
             try {
                 val provider = providerFuture.get()
                 cameraProvider = provider
@@ -243,7 +399,7 @@ class CameraXWebRtcManager(
                 activePreview = preview
 
                 preview.setSurfaceProvider(ContextCompat.getMainExecutor(context)) { request ->
-                    val helper = surfaceTextureHelper
+                    val helper = cameraTextureHelper
                     if (helper == null) {
                         request.willNotProvideSurface()
                         return@setSurfaceProvider
@@ -300,6 +456,7 @@ class CameraXWebRtcManager(
 
     fun switchCamera() {
         runOnMain {
+            if (currentSource != StreamSource.CAMERA) return@runOnMain
             currentLens = if (currentLens == CameraLens.BACK) CameraLens.FRONT else CameraLens.BACK
             torchEnabled = false
             zoomRatio = 1.0f
@@ -309,6 +466,7 @@ class CameraXWebRtcManager(
 
     fun setTorch(enabled: Boolean) {
         runOnMain {
+            if (currentSource != StreamSource.CAMERA) return@runOnMain
             val cam = activeCamera ?: return@runOnMain
             if (!cam.cameraInfo.hasFlashUnit()) {
                 torchEnabled = false
@@ -323,6 +481,7 @@ class CameraXWebRtcManager(
 
     fun setZoom(ratio: Float) {
         runOnMain {
+            if (currentSource != StreamSource.CAMERA) return@runOnMain
             val cam = activeCamera ?: return@runOnMain
             val clamped = ratio.coerceIn(minZoom, maxZoom)
             zoomRatio = clamped
@@ -348,7 +507,6 @@ class CameraXWebRtcManager(
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
         }
 
-        val sessionHolder = arrayOfNulls<PeerSession>(1)
         val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onSignalingChange(newState: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
@@ -401,7 +559,6 @@ class CameraXWebRtcManager(
         })
 
         val session = PeerSession(viewerId, pc, dc)
-        sessionHolder[0] = session
         peers[viewerId] = session
 
         val offerConstraints = MediaConstraints()
@@ -486,6 +643,7 @@ class CameraXWebRtcManager(
 
     private fun notifyCameraState() {
         callbacks.onCameraStateUpdated(
+            source = currentSource,
             lens = currentLens,
             torchEnabled = torchEnabled,
             hasFlash = hasFlash,
@@ -498,22 +656,17 @@ class CameraXWebRtcManager(
 
     fun stopAndRelease() {
         started = false
-        orientationListener?.disable()
-        orientationListener = null
-        activePreview = null
         for (viewerId in peers.keys.toList()) {
             removeViewer(viewerId)
         }
-        val cleanupWebRtc = {
+
+        runOnMain {
+            stopCameraCaptureInternal()
+            stopScreenCaptureInternal()
+            orientationListener = null
+
             attachedRenderer?.let { localVideoTrack?.removeSink(it) }
             attachedRenderer = null
-
-            try {
-                surfaceTextureHelper?.stopListening()
-                surfaceTextureHelper?.dispose()
-            } catch (_: Exception) {
-            }
-            surfaceTextureHelper = null
 
             localVideoTrack?.dispose()
             localVideoTrack = null
@@ -530,15 +683,6 @@ class CameraXWebRtcManager(
             } catch (_: Exception) {
             }
             cameraExecutor.shutdown()
-        }
-
-        runOnMain {
-            try {
-                cameraProvider?.unbindAll()
-            } catch (_: Exception) {
-            }
-            activeCamera = null
-            cleanupWebRtc()
         }
     }
 

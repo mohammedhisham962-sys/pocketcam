@@ -17,11 +17,13 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.LifecycleService
 import com.pocketcam.camera.MainActivity
 import com.pocketcam.camera.R
 import com.pocketcam.camera.model.CameraLens
 import com.pocketcam.camera.model.ConnectionStatus
+import com.pocketcam.camera.model.StreamSource
 import com.pocketcam.camera.model.StreamState
 import com.pocketcam.camera.signaling.SignalingClient
 import com.pocketcam.camera.util.Prefs
@@ -40,10 +42,13 @@ class CameraStreamService : LifecycleService() {
     companion object {
         const val ACTION_START = "com.pocketcam.camera.action.START"
         const val ACTION_STOP = "com.pocketcam.camera.action.STOP"
+        const val ACTION_SWITCH_SOURCE = "com.pocketcam.camera.action.SWITCH_SOURCE"
         const val EXTRA_SERVER_URL = "extra_server_url"
         const val EXTRA_ROOM_ID = "extra_room_id"
         const val EXTRA_PIN = "extra_pin"
         const val EXTRA_PIN_ENABLED = "extra_pin_enabled"
+        const val EXTRA_SOURCE = "extra_source"
+        const val EXTRA_PROJECTION_DATA = "extra_projection_data"
 
         private const val CHANNEL_ID = "pocketcam_stream_channel"
         private const val NOTIFICATION_ID = 1001
@@ -100,18 +105,70 @@ class CameraStreamService : LifecycleService() {
                 val roomId = intent.getStringExtra(EXTRA_ROOM_ID).orEmpty()
                 val pin = intent.getStringExtra(EXTRA_PIN).orEmpty()
                 val pinEnabled = intent.getBooleanExtra(EXTRA_PIN_ENABLED, true)
-                startStreaming(serverUrl, roomId, pin, pinEnabled)
+                val source = if (intent.getStringExtra(EXTRA_SOURCE) == "screen") {
+                    StreamSource.SCREEN
+                } else {
+                    StreamSource.CAMERA
+                }
+                val projectionData = IntentCompat.getParcelableExtra(
+                    intent,
+                    EXTRA_PROJECTION_DATA,
+                    Intent::class.java
+                )
+                startStreaming(serverUrl, roomId, pin, pinEnabled, source, projectionData)
+            }
+            ACTION_SWITCH_SOURCE -> {
+                val source = if (intent.getStringExtra(EXTRA_SOURCE) == "screen") {
+                    StreamSource.SCREEN
+                } else {
+                    StreamSource.CAMERA
+                }
+                val projectionData = IntentCompat.getParcelableExtra(
+                    intent,
+                    EXTRA_PROJECTION_DATA,
+                    Intent::class.java
+                )
+                switchSource(source, projectionData)
             }
         }
         return START_NOT_STICKY
     }
 
-    fun startStreaming(serverUrl: String, roomId: String, pin: String, pinEnabled: Boolean) {
+    private fun switchSource(source: StreamSource, projectionData: Intent?) {
+        val manager = webRtcManager ?: return
+        val current = _state.value
+        if (source == StreamSource.SCREEN) {
+            if (projectionData == null) return
+            startForegroundInternal("Sharing Screen • ${current.roomId}", StreamSource.SCREEN)
+            manager.switchToScreen(projectionData)
+        } else {
+            startForegroundInternal("Live • ${current.roomId}", StreamSource.CAMERA)
+            manager.switchToCamera()
+        }
+    }
+
+    fun startStreaming(
+        serverUrl: String,
+        roomId: String,
+        pin: String,
+        pinEnabled: Boolean,
+        initialSource: StreamSource = StreamSource.CAMERA,
+        projectionData: Intent? = null
+    ) {
         if (serverUrl.isBlank() || roomId.isBlank()) {
             _state.update {
                 it.copy(
                     status = ConnectionStatus.ERROR,
                     errorMessage = "Server URL and Room ID are required."
+                )
+            }
+            return
+        }
+        if (initialSource == StreamSource.SCREEN && projectionData == null) {
+            _state.update {
+                it.copy(
+                    status = ConnectionStatus.ERROR,
+                    errorMessage = "Screen sharing permission is required."
                 )
             }
             return
@@ -132,6 +189,7 @@ class CameraStreamService : LifecycleService() {
         _state.update {
             it.copy(
                 status = ConnectionStatus.CONNECTING,
+                source = initialSource,
                 serverUrl = httpBase,
                 roomId = roomId,
                 viewerUrl = viewerUrl,
@@ -141,7 +199,12 @@ class CameraStreamService : LifecycleService() {
             )
         }
 
-        startForegroundInternal("Starting camera stream ($roomId)...")
+        val startMsg = if (initialSource == StreamSource.SCREEN) {
+            "Starting screen share ($roomId)..."
+        } else {
+            "Starting camera stream ($roomId)..."
+        }
+        startForegroundInternal(startMsg, initialSource)
         acquireLocks()
 
         val manager = CameraXWebRtcManager(
@@ -149,6 +212,7 @@ class CameraStreamService : LifecycleService() {
             lifecycleOwner = this,
             callbacks = object : CameraXWebRtcManager.Callbacks {
                 override fun onCameraStateUpdated(
+                    source: StreamSource,
                     lens: CameraLens,
                     torchEnabled: Boolean,
                     hasFlash: Boolean,
@@ -159,6 +223,7 @@ class CameraStreamService : LifecycleService() {
                 ) {
                     _state.update {
                         it.copy(
+                            source = source,
                             lens = lens,
                             torchEnabled = torchEnabled,
                             hasFlash = hasFlash,
@@ -167,6 +232,11 @@ class CameraStreamService : LifecycleService() {
                             maxZoom = maxZoom,
                             micEnabled = micEnabled
                         )
+                    }
+                    val st = _state.value
+                    if (st.status == ConnectionStatus.LIVE) {
+                        val prefix = if (source == StreamSource.SCREEN) "Screen Share" else "Live"
+                        updateNotification("$prefix • ${st.roomId} • ${st.viewerCount} watching")
                     }
                     broadcastStatusUpdate()
                 }
@@ -183,6 +253,10 @@ class CameraStreamService : LifecycleService() {
                     sendStatusToViewer(viewerId)
                 }
 
+                override fun onScreenProjectionStopped() {
+                    stopStreaming()
+                }
+
                 override fun onError(message: String) {
                     _state.update {
                         it.copy(status = ConnectionStatus.ERROR, errorMessage = message)
@@ -191,7 +265,7 @@ class CameraStreamService : LifecycleService() {
             }
         )
         webRtcManager = manager
-        manager.startCapture()
+        manager.startCapture(initialSource, projectionData)
         pendingRenderer?.let { renderer ->
             manager.attachLocalRenderer(renderer)
         }
@@ -215,19 +289,22 @@ class CameraStreamService : LifecycleService() {
                             errorMessage = null
                         )
                     }
-                    updateNotification("Live • $roomId • $viewerCount watching")
+                    val prefix = if (_state.value.source == StreamSource.SCREEN) "Screen Share" else "Live"
+                    updateNotification("$prefix • $roomId • $viewerCount watching")
                 }
 
                 override fun onViewerJoined(viewerId: String, viewerCount: Int) {
                     _state.update { it.copy(viewerCount = viewerCount) }
-                    updateNotification("Live • $roomId • $viewerCount watching")
+                    val prefix = if (_state.value.source == StreamSource.SCREEN) "Screen Share" else "Live"
+                    updateNotification("$prefix • $roomId • $viewerCount watching")
                     webRtcManager?.createOfferForViewer(viewerId)
                 }
 
                 override fun onViewerLeft(viewerId: String, viewerCount: Int) {
                     webRtcManager?.removeViewer(viewerId)
                     _state.update { it.copy(viewerCount = viewerCount) }
-                    updateNotification("Live • $roomId • $viewerCount watching")
+                    val prefix = if (_state.value.source == StreamSource.SCREEN) "Screen Share" else "Live"
+                    updateNotification("$prefix • $roomId • $viewerCount watching")
                     broadcastStatusUpdate()
                 }
 
@@ -280,6 +357,7 @@ class CameraStreamService : LifecycleService() {
         val st = _state.value
         return JSONObject()
             .put("action", "status")
+            .put("source", if (st.source == StreamSource.SCREEN) "screen" else "camera")
             .put("lens", if (st.lens == CameraLens.BACK) "back" else "front")
             .put("torchEnabled", st.torchEnabled)
             .put("hasFlash", st.hasFlash)
@@ -430,13 +508,24 @@ class CameraStreamService : LifecycleService() {
             .build()
     }
 
-    private fun startForegroundInternal(contentText: String) {
+    private fun startForegroundInternal(contentText: String, source: StreamSource) {
         val notification = buildNotification(contentText)
-        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        val serviceType = if (source == StreamSource.SCREEN) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                0
+            }
         } else {
-            0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                0
+            }
         }
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
     }
