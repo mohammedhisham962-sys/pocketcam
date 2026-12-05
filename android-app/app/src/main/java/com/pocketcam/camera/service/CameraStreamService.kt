@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Binder
@@ -68,6 +70,13 @@ class CameraStreamService : LifecycleService() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var pendingRenderer: SurfaceViewRenderer? = null
     private var batteryReceiverRegistered = false
+    private var networkCallbackRegistered = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            signalingClient?.reconnectNow()
+        }
+    }
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -325,13 +334,16 @@ class CameraStreamService : LifecycleService() {
 
                 override fun onDisconnected(willRetry: Boolean) {
                     if (willRetry) {
+                        val hasLiveMedia = webRtcManager?.hasActiveMediaPeers() == true
                         _state.update {
                             it.copy(
-                                status = ConnectionStatus.CONNECTING,
-                                errorMessage = "Reconnecting to signaling server..."
+                                status = if (hasLiveMedia) ConnectionStatus.LIVE else ConnectionStatus.CONNECTING,
+                                errorMessage = if (hasLiveMedia) null else "Reconnecting to signaling server..."
                             )
                         }
-                        updateNotification("Reconnecting • $roomId...")
+                        if (!hasLiveMedia) {
+                            updateNotification("Reconnecting • $roomId...")
+                        }
                     }
                 }
             }
@@ -447,9 +459,27 @@ class CameraStreamService : LifecycleService() {
             wifiLock = wm.createWifiLock(mode, "PocketCam::StreamWifiLock")
             wifiLock?.acquire()
         }
+
+        if (!networkCallbackRegistered) {
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.registerDefaultNetworkCallback(networkCallback)
+                networkCallbackRegistered = true
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun releaseLocks() {
+        if (networkCallbackRegistered) {
+            try {
+                val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                cm.unregisterNetworkCallback(networkCallback)
+            } catch (_: Exception) {
+            }
+            networkCallbackRegistered = false
+        }
+
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {
@@ -503,6 +533,9 @@ class CameraStreamService : LifecycleService() {
             .setContentTitle("PocketCam Active")
             .setContentText(contentText)
             .setOngoing(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openPending)
             .addAction(0, "Stop Stream", stopPending)
             .build()

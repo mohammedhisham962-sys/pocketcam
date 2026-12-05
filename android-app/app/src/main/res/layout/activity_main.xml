@@ -265,6 +265,19 @@
                 android:textSize="13sp"
                 android:visibility="gone" />
 
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnBatteryUnrestricted"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Allow Unrestricted Background Run (Fixes Minimized Drops)"
+                android:textColor="#FCD34D"
+                android:textSize="12sp"
+                android:visibility="gone"
+                app:cornerRadius="10dp"
+                app:strokeColor="#F59E0B" />
+
             <!-- Viewer Link & QR Code Card -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardShare"

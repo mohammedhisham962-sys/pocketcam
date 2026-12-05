@@ -1,7 +1,5 @@
 package com.pocketcam.camera.signaling
 
-import android.os.Handler
-import android.os.Looper
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -9,6 +7,8 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
@@ -31,35 +31,45 @@ class SignalingClient(
     }
 
     private val client = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private var pingFuture: ScheduledFuture<*>? = null
+    private var reconnectFuture: ScheduledFuture<*>? = null
     private var webSocket: WebSocket? = null
+
+    @Volatile
     private var stopped = false
+    @Volatile
+    private var connected = false
     private var reconnectAttempt = 0
 
-    private val pingRunnable = object : Runnable {
-        override fun run() {
-            if (!stopped) {
-                sendJson(JSONObject().put("type", "ping"))
-                mainHandler.postDelayed(this, 20_000L)
+    fun connect() {
+        stopped = false
+        scheduler.execute { openSocket() }
+    }
+
+    fun reconnectNow() {
+        if (stopped || connected) return
+        scheduler.execute {
+            if (!stopped && !connected) {
+                reconnectFuture?.cancel(false)
+                reconnectAttempt = 0
+                openSocket()
             }
         }
     }
 
-    fun connect() {
-        stopped = false
-        openSocket()
-    }
-
     private fun openSocket() {
         if (stopped) return
+        webSocket?.cancel()
         val request = Request.Builder().url(wsUrl).build()
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                connected = true
                 reconnectAttempt = 0
                 val register = JSONObject()
                     .put("type", "register_camera")
@@ -69,8 +79,12 @@ class SignalingClient(
                     .put("cameraSecret", cameraSecret)
                 webSocket.send(register.toString())
 
-                mainHandler.removeCallbacks(pingRunnable)
-                mainHandler.postDelayed(pingRunnable, 20_000L)
+                pingFuture?.cancel(false)
+                pingFuture = scheduler.scheduleAtFixedRate({
+                    if (!stopped && connected) {
+                        sendJson(JSONObject().put("type", "ping"))
+                    }
+                }, 15, 15, TimeUnit.SECONDS)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -125,25 +139,30 @@ class SignalingClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                handleSocketClosed()
+                handleSocketClosed(webSocket)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                handleSocketClosed()
+                handleSocketClosed(webSocket)
             }
         })
     }
 
-    private fun handleSocketClosed() {
-        mainHandler.removeCallbacks(pingRunnable)
+    private fun handleSocketClosed(closedSocket: WebSocket) {
+        if (webSocket !== closedSocket) return
+        connected = false
+        pingFuture?.cancel(false)
+        pingFuture = null
+
         if (stopped) {
             listener.onDisconnected(false)
             return
         }
         listener.onDisconnected(true)
-        val delayMs = min(15_000L, 2_000L * (1L shl min(reconnectAttempt, 3)))
+        val delayMs = min(10_000L, 1_500L * (1L shl min(reconnectAttempt, 3)))
         reconnectAttempt++
-        mainHandler.postDelayed({ openSocket() }, delayMs)
+        reconnectFuture?.cancel(false)
+        reconnectFuture = scheduler.schedule({ openSocket() }, delayMs, TimeUnit.MILLISECONDS)
     }
 
     fun sendSignal(targetId: String, payload: JSONObject) {
@@ -171,9 +190,12 @@ class SignalingClient(
 
     fun close() {
         stopped = true
-        mainHandler.removeCallbacksAndMessages(null)
+        connected = false
+        pingFuture?.cancel(false)
+        reconnectFuture?.cancel(false)
         webSocket?.close(1000, "Camera stopped")
         webSocket = null
+        scheduler.shutdownNow()
         client.dispatcher.executorService.shutdown()
     }
 }

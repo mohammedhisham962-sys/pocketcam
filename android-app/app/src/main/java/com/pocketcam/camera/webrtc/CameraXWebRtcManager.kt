@@ -36,6 +36,7 @@ import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.ScreenCapturerAndroid
@@ -498,8 +499,24 @@ class CameraXWebRtcManager(
         }
     }
 
+    fun hasActiveMediaPeers(): Boolean = peers.values.any { session ->
+        val s = session.peerConnection.iceConnectionState()
+        s == PeerConnection.IceConnectionState.CONNECTED ||
+            s == PeerConnection.IceConnectionState.COMPLETED
+    }
+
     fun createOfferForViewer(viewerId: String) {
         val factory = peerConnectionFactory ?: return
+        val existing = peers[viewerId]
+        if (existing != null) {
+            val state = existing.peerConnection.iceConnectionState()
+            if (state == PeerConnection.IceConnectionState.CONNECTED ||
+                state == PeerConnection.IceConnectionState.COMPLETED
+            ) {
+                callbacks.onViewerDataChannelOpen(viewerId)
+                return
+            }
+        }
         removeViewer(viewerId)
 
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
@@ -535,7 +552,21 @@ class CameraXWebRtcManager(
             override fun onTrack(transceiver: RtpTransceiver?) {}
         }) ?: return
 
-        localVideoTrack?.let { pc.addTrack(it, listOf("pocketcam-stream")) }
+        localVideoTrack?.let { track ->
+            val videoSender = pc.addTrack(track, listOf("pocketcam-stream"))
+            try {
+                val params = videoSender.parameters
+                params.degradationPreference = RtpParameters.DegradationPreference.BALANCED
+                for (encoding in params.encodings) {
+                    encoding.maxBitrateBps = 1_200_000
+                    encoding.minBitrateBps = 150_000
+                    encoding.maxFramerate = 24
+                }
+                videoSender.parameters = params
+            } catch (e: Exception) {
+                Log.w("PocketCamWebRTC", "Unable to tune video sender params", e)
+            }
+        }
         localAudioTrack?.let { pc.addTrack(it, listOf("pocketcam-stream")) }
 
         val dc = pc.createDataChannel("controls", DataChannel.Init().apply { ordered = true })

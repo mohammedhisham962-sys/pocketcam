@@ -14,6 +14,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
@@ -147,6 +149,11 @@ class MainActivity : AppCompatActivity() {
         bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
     }
 
+    override fun onResume() {
+        super.onResume()
+        refreshBatteryBanner()
+    }
+
     override fun onStop() {
         super.onStop()
         streamService?.detachLocalRenderer(binding.localSurfaceView)
@@ -225,6 +232,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnTorch.setOnClickListener { streamService?.toggleTorch() }
         binding.btnMic.setOnClickListener { streamService?.toggleMic() }
         binding.btnBlackout.setOnClickListener { enterBlackoutMode() }
+        binding.btnBatteryUnrestricted.setOnClickListener { requestBatteryExemption() }
 
         binding.btnCopyLink.setOnClickListener {
             val url = currentShareableViewerUrl(streamService?.state?.value) ?: return@setOnClickListener
@@ -540,5 +548,30 @@ class MainActivity : AppCompatActivity() {
         lp.screenBrightness = savedBrightness
         window.attributes = lp
         binding.blackoutOverlay.visibility = View.GONE
+    }
+
+    private fun refreshBatteryBanner() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val unrestricted = pm.isIgnoringBatteryOptimizations(packageName)
+        binding.btnBatteryUnrestricted.visibility = if (unrestricted) View.GONE else View.VISIBLE
+    }
+
+    private fun requestBatteryExemption() {
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+                Toast.makeText(
+                    this,
+                    "Open Settings -> Apps -> PocketCam -> Battery -> Unrestricted",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 }
