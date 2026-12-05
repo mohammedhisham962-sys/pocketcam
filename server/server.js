@@ -33,13 +33,24 @@ function loadDotEnvIfPresent(envPath) {
   }
 }
 
+function normalizeIceUrl(rawUrl, defaultScheme) {
+  const cleaned = String(rawUrl || '')
+    .trim()
+    .replace(/^['"]|['"]$/g, '');
+  if (!cleaned) return '';
+  if (/^(stun|stuns|turn|turns):/i.test(cleaned)) {
+    return cleaned;
+  }
+  return `${defaultScheme}:${cleaned}`;
+}
+
 function buildIceServers() {
   const stunRaw =
     process.env.STUN_URLS ||
     'stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302';
   const stunUrls = stunRaw
-    .split(',')
-    .map((s) => s.trim())
+    .split(/[\s,]+/)
+    .map((s) => normalizeIceUrl(s, 'stun'))
     .filter(Boolean);
 
   const iceServers = [];
@@ -50,16 +61,16 @@ function buildIceServers() {
   const turnRaw = (process.env.TURN_URLS || '').trim();
   if (turnRaw) {
     const turnUrls = turnRaw
-      .split(',')
-      .map((s) => s.trim())
+      .split(/[\s,]+/)
+      .map((s) => normalizeIceUrl(s, 'turn'))
       .filter(Boolean);
     if (turnUrls.length > 0) {
       const turnServer = { urls: turnUrls };
       if (process.env.TURN_USERNAME) {
-        turnServer.username = process.env.TURN_USERNAME;
+        turnServer.username = process.env.TURN_USERNAME.trim();
       }
       if (process.env.TURN_CREDENTIAL) {
-        turnServer.credential = process.env.TURN_CREDENTIAL;
+        turnServer.credential = process.env.TURN_CREDENTIAL.trim();
       }
       iceServers.push(turnServer);
     }

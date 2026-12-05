@@ -237,23 +237,38 @@
 
   function createPeerConnection(iceServers) {
     closePeerConnection();
-    pc = new RTCPeerConnection({ iceServers: iceServers || [] });
+    try {
+      pc = new RTCPeerConnection({ iceServers: iceServers || [] });
+    } catch (err) {
+      els.waitingBanner.hidden = false;
+      els.waitingText.textContent = `WebRTC config error: ${err.message}. Check TURN_URLS format on server.`;
+      els.liveChip.classList.remove('is-live');
+      els.liveLabel.textContent = 'ERROR';
+      setStatus('error', 'WebRTC config error');
+      return;
+    }
 
     const remoteStream = new MediaStream();
     els.remoteVideo.srcObject = remoteStream;
 
     pc.ontrack = (event) => {
       if (event.streams && event.streams[0]) {
-        els.remoteVideo.srcObject = event.streams[0];
+        if (els.remoteVideo.srcObject !== event.streams[0]) {
+          els.remoteVideo.srcObject = event.streams[0];
+        }
       } else {
         remoteStream.addTrack(event.track);
       }
+      els.waitingText.textContent = 'Connecting video & audio route...';
+      els.remoteVideo.play().catch(() => {});
+      updateSpeakerUI();
+    };
+
+    els.remoteVideo.onloadeddata = () => {
       els.waitingBanner.hidden = true;
       els.liveChip.classList.add('is-live');
       els.liveLabel.textContent = 'LIVE';
-      setStatus('live', `Streaming ${currentRoomId}`);
-      els.remoteVideo.play().catch(() => {});
-      updateSpeakerUI();
+      setStatus('live', `Live • ${currentRoomId}`);
     };
 
     pc.ondatachannel = (event) => {
@@ -295,11 +310,17 @@
         els.liveChip.classList.add('is-live');
         els.liveLabel.textContent = 'LIVE';
         setStatus('live', `Live • ${currentRoomId}`);
-      } else if (state === 'disconnected' || state === 'checking') {
+      } else if (state === 'checking') {
+        els.waitingBanner.hidden = false;
+        els.waitingText.textContent = 'Connecting media route (ICE checking)...';
+        setStatus('connecting', 'Connecting stream...');
+      } else if (state === 'disconnected') {
+        els.waitingBanner.hidden = false;
+        els.waitingText.textContent = 'Media route interrupted, reconnecting...';
         setStatus('connecting', 'Reconnecting stream...');
       } else if (state === 'failed') {
         els.waitingBanner.hidden = false;
-        els.waitingText.textContent = 'ICE connection failed (strict NAT may require TURN relay).';
+        els.waitingText.textContent = 'ICE connection failed. Check TURN credentials or firewall.';
         els.liveChip.classList.remove('is-live');
         els.liveLabel.textContent = 'FAILED';
         setStatus('error', 'Connection failed');
@@ -411,7 +432,13 @@
           break;
 
         case 'signal':
-          await handleSignal(msg.payload);
+          try {
+            await handleSignal(msg.payload);
+          } catch (err) {
+            els.waitingBanner.hidden = false;
+            els.waitingText.textContent = `WebRTC handshake error: ${err.message}`;
+            setStatus('error', 'Handshake error');
+          }
           break;
 
         case 'control':

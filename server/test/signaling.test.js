@@ -42,7 +42,13 @@ function waitForMessage(ws, predicate, timeoutMs = 4000) {
 async function run() {
   const port = 3456;
   const serverProc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, PORT: String(port) },
+    env: {
+      ...process.env,
+      PORT: String(port),
+      TURN_URLS: 'free.expressturn.com:3478, turn:free.expressturn.com:3478?transport=tcp',
+      TURN_USERNAME: 'u1',
+      TURN_CREDENTIAL: 'p1',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -69,7 +75,11 @@ async function run() {
     const iceRes = await fetch(`http://127.0.0.1:${port}/api/ice-config`);
     assert.strictEqual(iceRes.status, 200);
     const iceJson = await iceRes.json();
-    assert.ok(Array.isArray(iceJson.iceServers) && iceJson.iceServers.length >= 1);
+    assert.ok(Array.isArray(iceJson.iceServers) && iceJson.iceServers.length === 2);
+    assert.deepStrictEqual(iceJson.iceServers[1].urls, [
+      'turn:free.expressturn.com:3478',
+      'turn:free.expressturn.com:3478?transport=tcp',
+    ]);
 
     const watchRes = await fetch(`http://127.0.0.1:${port}/watch/cam-test01`);
     assert.strictEqual(watchRes.status, 200);
