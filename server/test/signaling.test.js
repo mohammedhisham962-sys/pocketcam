@@ -154,6 +154,68 @@ async function run() {
     await waitForMessage(cameraWs, (m) => m.type === 'viewer_left');
     cameraWs.close();
 
+    // 6. Two isolated concurrent rooms with separate PINs
+    const cam2Ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const cam3Ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await Promise.all([
+      new Promise((r) => cam2Ws.once('open', r)),
+      new Promise((r) => cam3Ws.once('open', r)),
+    ]);
+
+    const reg2 = waitForMessage(cam2Ws, (m) => m.type === 'registered');
+    cam2Ws.send(
+      JSON.stringify({
+        type: 'register_camera',
+        roomId: 'cam-roomA',
+        pinHash: sha256('cam-roomA:1111'),
+        deviceName: 'Phone A',
+        cameraSecret: 'secret-roomA-1234',
+      })
+    );
+    const reg3 = waitForMessage(cam3Ws, (m) => m.type === 'registered');
+    cam3Ws.send(
+      JSON.stringify({
+        type: 'register_camera',
+        roomId: 'cam-roomB',
+        pinHash: sha256('cam-roomB:2222'),
+        deviceName: 'Phone B',
+        cameraSecret: 'secret-roomB-1234',
+      })
+    );
+    await Promise.all([reg2, reg3]);
+
+    const multiViewerA = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const multiViewerB = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await Promise.all([
+      new Promise((r) => multiViewerA.once('open', r)),
+      new Promise((r) => multiViewerB.once('open', r)),
+    ]);
+
+    // Room B PIN fails on Room A
+    const crossFail = waitForMessage(multiViewerA, (m) => m.type === 'auth_failed');
+    multiViewerA.send(
+      JSON.stringify({ type: 'join_viewer', roomId: 'cam-roomA', pinHash: sha256('cam-roomA:2222') })
+    );
+    await crossFail;
+
+    // Both rooms join concurrently with their own PINs
+    const joinA = waitForMessage(multiViewerA, (m) => m.type === 'joined');
+    const joinB = waitForMessage(multiViewerB, (m) => m.type === 'joined');
+    multiViewerA.send(
+      JSON.stringify({ type: 'join_viewer', roomId: 'cam-roomA', pinHash: sha256('cam-roomA:1111') })
+    );
+    multiViewerB.send(
+      JSON.stringify({ type: 'join_viewer', roomId: 'cam-roomB', pinHash: sha256('cam-roomB:2222') })
+    );
+    const [resA, resB] = await Promise.all([joinA, joinB]);
+    assert.strictEqual(resA.roomId, 'cam-roomA');
+    assert.strictEqual(resB.roomId, 'cam-roomB');
+
+    multiViewerA.close();
+    multiViewerB.close();
+    cam2Ws.close();
+    cam3Ws.close();
+
     console.log('ALL SIGNALING TESTS PASSED');
   } finally {
     serverProc.kill();

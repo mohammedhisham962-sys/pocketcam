@@ -73,19 +73,30 @@
     return result;
   }
 
+  const STORAGE_ROOMS_KEY = 'pocketcam_saved_rooms_v1';
+
   const els = {
     statusDot: document.getElementById('statusDot'),
     connectionSubtitle: document.getElementById('connectionSubtitle'),
     deviceBadge: document.getElementById('deviceBadge'),
     batteryBadge: document.getElementById('batteryBadge'),
     viewersBadge: document.getElementById('viewersBadge'),
+    saveCurrentRoomBtn: document.getElementById('saveCurrentRoomBtn'),
+    multiViewNavBtn: document.getElementById('multiViewNavBtn'),
     disconnectBtn: document.getElementById('disconnectBtn'),
+
     connectCard: document.getElementById('connectCard'),
     connectForm: document.getElementById('connectForm'),
     roomInput: document.getElementById('roomInput'),
     pinInput: document.getElementById('pinInput'),
+    labelInput: document.getElementById('labelInput'),
+    saveRoomCheckbox: document.getElementById('saveRoomCheckbox'),
     connectError: document.getElementById('connectError'),
     connectBtn: document.getElementById('connectBtn'),
+    savedRoomsSection: document.getElementById('savedRoomsSection'),
+    savedRoomsList: document.getElementById('savedRoomsList'),
+    watchAllSavedBtn: document.getElementById('watchAllSavedBtn'),
+
     viewerStage: document.getElementById('viewerStage'),
     videoFrame: document.getElementById('videoFrame'),
     remoteVideo: document.getElementById('remoteVideo'),
@@ -118,22 +129,356 @@
     remoteTextForm: document.getElementById('remoteTextForm'),
     remoteTextInput: document.getElementById('remoteTextInput'),
     remoteTextSendBtn: document.getElementById('remoteTextSendBtn'),
+
+    multiStage: document.getElementById('multiStage'),
+    multiCountBadge: document.getElementById('multiCountBadge'),
+    multiAddForm: document.getElementById('multiAddForm'),
+    multiLabelInput: document.getElementById('multiLabelInput'),
+    multiRoomInput: document.getElementById('multiRoomInput'),
+    multiPinInput: document.getElementById('multiPinInput'),
+    multiBackBtn: document.getElementById('multiBackBtn'),
+    multiEmptyState: document.getElementById('multiEmptyState'),
+    multiGrid: document.getElementById('multiGrid'),
   };
 
-  let ws = null;
-  let pc = null;
-  let dataChannel = null;
+  // --- Local Saved Rooms Storage ---
+  function loadSavedRooms() {
+    try {
+      const raw = localStorage.getItem(STORAGE_ROOMS_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function persistSavedRooms(list) {
+    try {
+      localStorage.setItem(STORAGE_ROOMS_KEY, JSON.stringify(list));
+    } catch {}
+  }
+
+  function upsertSavedRoom(roomId, pin, label) {
+    const cleanId = (roomId || '').trim();
+    if (!cleanId) return loadSavedRooms();
+    const list = loadSavedRooms();
+    const idx = list.findIndex((r) => r.roomId === cleanId);
+    const entry = {
+      roomId: cleanId,
+      pin: typeof pin === 'string' ? pin.trim() : '',
+      label: (label || '').trim() || (idx >= 0 ? list[idx].label : '') || cleanId,
+    };
+    if (idx >= 0) {
+      if (!entry.pin && list[idx].pin) entry.pin = list[idx].pin;
+      list[idx] = entry;
+    } else {
+      list.push(entry);
+    }
+    persistSavedRooms(list);
+    renderSavedRoomsList();
+    return list;
+  }
+
+  function removeSavedRoom(roomId) {
+    const list = loadSavedRooms().filter((r) => r.roomId !== roomId);
+    persistSavedRooms(list);
+    renderSavedRoomsList();
+    return list;
+  }
+
+  function getRoomRotation(roomId) {
+    try {
+      return Number(localStorage.getItem(`pocketcam_rot_${roomId}`) || 0) % 360;
+    } catch {
+      return 0;
+    }
+  }
+
+  function setRoomRotation(roomId, deg) {
+    try {
+      if (roomId) {
+        localStorage.setItem(`pocketcam_rot_${roomId}`, String(((deg % 360) + 360) % 360));
+      }
+    } catch {}
+  }
+
+  // --- Shared Video Helpers ---
+  function applyElementRotation(containerEl, videoEl, deg) {
+    const rot = ((deg % 360) + 360) % 360;
+    const frameW = containerEl.clientWidth;
+    const frameH = containerEl.clientHeight;
+    if ((rot === 90 || rot === 270) && frameW > 0 && frameH > 0) {
+      videoEl.style.width = `${frameH}px`;
+      videoEl.style.height = `${frameW}px`;
+      videoEl.style.maxWidth = 'none';
+      videoEl.style.maxHeight = 'none';
+      videoEl.style.flexShrink = '0';
+      videoEl.style.transform = `rotate(${rot}deg)`;
+    } else {
+      videoEl.style.width = '100%';
+      videoEl.style.height = '100%';
+      videoEl.style.maxWidth = '';
+      videoEl.style.maxHeight = '';
+      videoEl.style.flexShrink = '';
+      videoEl.style.transform = rot === 180 ? 'rotate(180deg)' : '';
+    }
+  }
+
+  function downloadSnapshot(videoEl, roomId, deg) {
+    if (!videoEl.videoWidth || !videoEl.videoHeight) return;
+    const rot = ((deg % 360) + 360) % 360;
+    const swap = rot === 90 || rot === 270;
+    const canvas = document.createElement('canvas');
+    canvas.width = swap ? videoEl.videoHeight : videoEl.videoWidth;
+    canvas.height = swap ? videoEl.videoWidth : videoEl.videoHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate((rot * Math.PI) / 180);
+    ctx.drawImage(videoEl, -videoEl.videoWidth / 2, -videoEl.videoHeight / 2);
+    const link = document.createElement('a');
+    link.download = `pocketcam-${roomId}-${Date.now()}.png`;
+    link.href = canvas.toDataURL('image/png');
+    link.click();
+  }
+
+  // --- Shared WebRTC + WebSocket Room Client ---
+  function createRoomClient({
+    roomId,
+    pin,
+    videoEl,
+    onJoined,
+    onAuthError,
+    onRoomError,
+    onLive,
+    onCameraStatus,
+    onStateMessage,
+    onOffline,
+  }) {
+    let ws = null;
+    let pc = null;
+    let dataChannel = null;
+    let lastIceServers = [];
+    let remoteDescSet = false;
+    let pendingIceCandidates = [];
+    let heartbeatTimer = null;
+    let stopped = false;
+
+    function closePeer() {
+      remoteDescSet = false;
+      pendingIceCandidates = [];
+      if (dataChannel) {
+        try { dataChannel.close(); } catch {}
+        dataChannel = null;
+      }
+      if (pc) {
+        try { pc.close(); } catch {}
+        pc = null;
+      }
+      if (videoEl.srcObject) {
+        videoEl.srcObject = null;
+      }
+    }
+
+    function sendControl(payload) {
+      if (dataChannel && dataChannel.readyState === 'open') {
+        dataChannel.send(JSON.stringify(payload));
+      } else if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'control', payload }));
+      }
+    }
+
+    function createPeer(iceServers) {
+      closePeer();
+      try {
+        pc = new RTCPeerConnection({ iceServers: iceServers || [] });
+      } catch (err) {
+        onStateMessage?.('error', `WebRTC config error: ${err.message}`);
+        return;
+      }
+
+      const remoteStream = new MediaStream();
+      videoEl.srcObject = remoteStream;
+
+      pc.ontrack = (event) => {
+        if (event.streams && event.streams[0]) {
+          if (videoEl.srcObject !== event.streams[0]) {
+            videoEl.srcObject = event.streams[0];
+          }
+        } else {
+          remoteStream.addTrack(event.track);
+        }
+        onStateMessage?.('connecting', 'Connecting video & audio route...');
+        videoEl.play().catch(() => {});
+      };
+
+      videoEl.onloadeddata = () => {
+        onLive?.();
+      };
+
+      pc.ondatachannel = (event) => {
+        if (event.channel.label === 'controls') {
+          dataChannel = event.channel;
+          dataChannel.onopen = () => sendControl({ action: 'request_status' });
+          dataChannel.onmessage = (msgEvent) => {
+            try {
+              const msg = JSON.parse(msgEvent.data);
+              if (msg.action === 'status') onCameraStatus?.(msg);
+            } catch {}
+          };
+        }
+      };
+
+      pc.onicecandidate = (event) => {
+        if (event.candidate && ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'signal',
+              payload: {
+                candidate: event.candidate.candidate,
+                sdpMid: event.candidate.sdpMid,
+                sdpMLineIndex: event.candidate.sdpMLineIndex,
+              },
+            })
+          );
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        const state = pc.iceConnectionState;
+        if (state === 'connected' || state === 'completed') {
+          onLive?.();
+        } else if (state === 'checking') {
+          onStateMessage?.('connecting', 'Connecting media route (ICE checking)...');
+        } else if (state === 'disconnected') {
+          onStateMessage?.('connecting', 'Media route interrupted, reconnecting...');
+        } else if (state === 'failed') {
+          onStateMessage?.('error', 'ICE connection failed. Check TURN credentials or firewall.');
+        }
+      };
+    }
+
+    async function handleSignal(payload) {
+      if (payload.sdpType === 'offer') {
+        if (!pc || pc.signalingState === 'closed' || remoteDescSet) {
+          createPeer(lastIceServers);
+        }
+        await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: payload.sdp }));
+        remoteDescSet = true;
+        for (const cand of pendingIceCandidates) {
+          try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch {}
+        }
+        pendingIceCandidates = [];
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        ws.send(JSON.stringify({ type: 'signal', payload: { sdpType: 'answer', sdp: answer.sdp } }));
+      } else if (payload.candidate) {
+        if (!pc) return;
+        const candObj = {
+          candidate: payload.candidate,
+          sdpMid: payload.sdpMid,
+          sdpMLineIndex: payload.sdpMLineIndex,
+        };
+        if (remoteDescSet) {
+          try { await pc.addIceCandidate(new RTCIceCandidate(candObj)); } catch {}
+        } else {
+          pendingIceCandidates.push(candObj);
+        }
+      }
+    }
+
+    function start() {
+      stopped = false;
+      onStateMessage?.('connecting', 'Connecting to signaling server...');
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+
+      ws.onopen = () => {
+        const cleanPin = (pin || '').trim();
+        const pinHash = cleanPin ? sha256Hex(`${roomId}:${cleanPin}`) : '';
+        ws.send(JSON.stringify({ type: 'join_viewer', roomId, pinHash }));
+        heartbeatTimer = setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 20000);
+      };
+
+      ws.onmessage = async (event) => {
+        if (stopped) return;
+        let msg;
+        try { msg = JSON.parse(event.data); } catch { return; }
+
+        switch (msg.type) {
+          case 'auth_required':
+            onAuthError?.(`"${msg.deviceName || roomId}" requires a PIN to watch.`, true);
+            break;
+          case 'auth_failed':
+            onAuthError?.(msg.message || 'Incorrect PIN.', false);
+            break;
+          case 'room_error':
+            onRoomError?.(msg.message || 'Camera is offline.');
+            break;
+          case 'joined':
+            lastIceServers = msg.iceServers || [];
+            onJoined?.(msg);
+            createPeer(lastIceServers);
+            break;
+          case 'signal':
+            try {
+              await handleSignal(msg.payload);
+            } catch (err) {
+              onStateMessage?.('error', `WebRTC handshake error: ${err.message}`);
+            }
+            break;
+          case 'control':
+            if (msg.payload && msg.payload.action === 'status') {
+              onCameraStatus?.(msg.payload);
+            }
+            break;
+          case 'camera_offline':
+            closePeer();
+            onOffline?.('Camera went offline. Waiting for it to reconnect...');
+            break;
+        }
+      };
+
+      ws.onclose = () => {
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+          heartbeatTimer = null;
+        }
+        if (!stopped) {
+          onOffline?.('Signaling disconnected.');
+        }
+      };
+    }
+
+    function stop() {
+      stopped = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      closePeer();
+      if (ws) {
+        try { ws.close(); } catch {}
+        ws = null;
+      }
+    }
+
+    return { start, stop, sendControl };
+  }
+
+  // --- Single View State ---
+  let singleClient = null;
   let currentRoomId = '';
   let currentPin = '';
-  let lastIceServers = [];
-  let remoteDescSet = false;
-  let pendingIceCandidates = [];
-  let heartbeatTimer = null;
-  let userIntentDisconnect = false;
+  let currentLabel = '';
   let videoRotation = 0;
   let remoteTouchActive = true;
   let pointerStart = null;
   let lastWheelSentAt = 0;
+  let zoomDebounceTimer = null;
   let cameraState = {
     source: 'camera',
     lens: 'back',
@@ -146,7 +491,9 @@
     remoteControlSupported: true,
     remoteControlEnabled: false,
   };
-  let zoomDebounceTimer = null;
+
+  // --- Multi-View Grid State ---
+  const gridTiles = new Map(); // roomId -> { el, client, state, rotation }
 
   function setStatus(state, subtitle) {
     els.statusDot.className = 'brand-dot ' + state;
@@ -163,36 +510,37 @@
     els.connectError.textContent = '';
   }
 
-  function applyVideoRotation() {
-    const rot = ((videoRotation % 360) + 360) % 360;
-    els.rotateLabel.textContent = `Rotate ${rot}°`;
-    els.rotateBtn.classList.toggle('active', rot !== 0);
-
-    const frameW = els.videoFrame.clientWidth;
-    const frameH = els.videoFrame.clientHeight;
-    if ((rot === 90 || rot === 270) && frameW > 0 && frameH > 0) {
-      els.remoteVideo.style.width = `${frameH}px`;
-      els.remoteVideo.style.height = `${frameW}px`;
-      els.remoteVideo.style.maxWidth = 'none';
-      els.remoteVideo.style.maxHeight = 'none';
-      els.remoteVideo.style.flexShrink = '0';
-      els.remoteVideo.style.transform = `rotate(${rot}deg)`;
-    } else {
-      els.remoteVideo.style.width = '100%';
-      els.remoteVideo.style.height = '100%';
-      els.remoteVideo.style.maxWidth = '';
-      els.remoteVideo.style.maxHeight = '';
-      els.remoteVideo.style.flexShrink = '';
-      els.remoteVideo.style.transform = rot === 180 ? 'rotate(180deg)' : '';
-    }
-  }
-
   function updateSpeakerUI() {
     const muted = els.remoteVideo.muted;
     els.speakerIcon.textContent = muted ? '🔇' : '🔊';
     els.speakerLabel.textContent = muted ? 'Speaker Off' : 'Speaker On';
     els.speakerBtn.classList.toggle('active', !muted);
     els.unmuteFloatingBtn.hidden = !muted || els.viewerStage.hidden;
+  }
+
+  function applyVideoRotation() {
+    const rot = ((videoRotation % 360) + 360) % 360;
+    els.rotateLabel.textContent = `Rotate ${rot}°`;
+    els.rotateBtn.classList.toggle('active', rot !== 0);
+    applyElementRotation(els.videoFrame, els.remoteVideo, rot);
+  }
+
+  function isRemoteTouchInteractive() {
+    return (
+      cameraState.source === 'screen' &&
+      cameraState.remoteControlSupported !== false &&
+      Boolean(cameraState.remoteControlEnabled) &&
+      remoteTouchActive
+    );
+  }
+
+  function updateTouchOverlayUI() {
+    const canTouch = isRemoteTouchInteractive();
+    els.videoFrame.classList.toggle('touch-active', canTouch);
+    els.remoteTouchToggleBtn.classList.toggle('active', remoteTouchActive);
+    els.remoteTouchToggleBtn.textContent = remoteTouchActive
+      ? 'Touch Control: ON'
+      : 'Touch Control: OFF';
   }
 
   function applyCameraStatus(status) {
@@ -244,312 +592,488 @@
     }
   }
 
-  function sendControl(payload) {
-    if (dataChannel && dataChannel.readyState === 'open') {
-      dataChannel.send(JSON.stringify(payload));
-    } else if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'control', payload }));
+  function stopSingleClient() {
+    if (singleClient) {
+      singleClient.stop();
+      singleClient = null;
     }
   }
 
-  function closePeerConnection() {
-    remoteDescSet = false;
-    pendingIceCandidates = [];
-    if (dataChannel) {
-      try { dataChannel.close(); } catch {}
-      dataChannel = null;
+  function stopAllGridTiles() {
+    for (const tile of gridTiles.values()) {
+      tile.client.stop();
     }
-    if (pc) {
-      try { pc.close(); } catch {}
-      pc = null;
-    }
-    if (els.remoteVideo.srcObject) {
-      els.remoteVideo.srcObject = null;
-    }
+    gridTiles.clear();
+    els.multiGrid.innerHTML = '';
+    els.multiCountBadge.textContent = '0 rooms';
   }
 
-  function disconnectAll(showConnectScreen = true) {
-    userIntentDisconnect = true;
-    if (heartbeatTimer) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
-    }
-    closePeerConnection();
-    if (ws) {
-      try { ws.close(); } catch {}
-      ws = null;
-    }
-    if (showConnectScreen) {
-      cameraState.source = 'camera';
-      cameraState.remoteControlEnabled = false;
-      els.remoteTouchDock.hidden = true;
-      els.zoomRow.hidden = false;
-      els.videoFrame.classList.remove('touch-active');
-      els.viewerStage.hidden = true;
-      els.connectCard.hidden = false;
-      els.disconnectBtn.hidden = true;
-      els.deviceBadge.hidden = true;
-      els.batteryBadge.hidden = true;
-      els.viewersBadge.hidden = true;
-      els.connectBtn.disabled = false;
-      setStatus('', 'Remote WebRTC Monitor');
-    }
+  function showConnectHome() {
+    stopSingleClient();
+    stopAllGridTiles();
+    cameraState.source = 'camera';
+    cameraState.remoteControlEnabled = false;
+    els.remoteTouchDock.hidden = true;
+    els.zoomRow.hidden = false;
+    els.videoFrame.classList.remove('touch-active');
+    els.viewerStage.hidden = true;
+    els.multiStage.hidden = true;
+    els.connectCard.hidden = false;
+    els.disconnectBtn.hidden = true;
+    els.saveCurrentRoomBtn.hidden = true;
+    els.multiViewNavBtn.hidden = false;
+    els.deviceBadge.hidden = true;
+    els.batteryBadge.hidden = true;
+    els.viewersBadge.hidden = true;
+    els.connectBtn.disabled = false;
+    setStatus('', 'Remote WebRTC Monitor');
+    renderSavedRoomsList();
   }
 
-  function createPeerConnection(iceServers) {
-    closePeerConnection();
-    try {
-      pc = new RTCPeerConnection({ iceServers: iceServers || [] });
-    } catch (err) {
-      els.waitingBanner.hidden = false;
-      els.waitingText.textContent = `WebRTC config error: ${err.message}. Check TURN_URLS format on server.`;
-      els.liveChip.classList.remove('is-live');
-      els.liveLabel.textContent = 'ERROR';
-      setStatus('error', 'WebRTC config error');
-      return;
-    }
+  function connectToRoom(roomId, pin, label = '') {
+    clearError();
+    stopSingleClient();
+    stopAllGridTiles();
 
-    const remoteStream = new MediaStream();
-    els.remoteVideo.srcObject = remoteStream;
+    currentRoomId = roomId.trim();
+    currentPin = (pin || '').trim();
+    currentLabel = (label || '').trim();
+    els.connectBtn.disabled = true;
+    setStatus('connecting', 'Connecting to signaling server...');
 
-    pc.ontrack = (event) => {
-      if (event.streams && event.streams[0]) {
-        if (els.remoteVideo.srcObject !== event.streams[0]) {
-          els.remoteVideo.srcObject = event.streams[0];
-        }
-      } else {
-        remoteStream.addTrack(event.track);
-      }
-      els.waitingText.textContent = 'Connecting video & audio route...';
-      els.remoteVideo.play().catch(() => {});
-      updateSpeakerUI();
-    };
-
-    els.remoteVideo.onloadeddata = () => {
-      els.waitingBanner.hidden = true;
-      els.liveChip.classList.add('is-live');
-      els.liveLabel.textContent = 'LIVE';
-      setStatus('live', `Live • ${currentRoomId}`);
-      applyVideoRotation();
-    };
-
-    pc.ondatachannel = (event) => {
-      if (event.channel.label === 'controls') {
-        dataChannel = event.channel;
-        dataChannel.onopen = () => {
-          sendControl({ action: 'request_status' });
-        };
-        dataChannel.onmessage = (msgEvent) => {
-          try {
-            const msg = JSON.parse(msgEvent.data);
-            if (msg.action === 'status') {
-              applyCameraStatus(msg);
-            }
-          } catch {}
-        };
-      }
-    };
-
-    pc.onicecandidate = (event) => {
-      if (event.candidate && ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(
-          JSON.stringify({
-            type: 'signal',
-            payload: {
-              candidate: event.candidate.candidate,
-              sdpMid: event.candidate.sdpMid,
-              sdpMLineIndex: event.candidate.sdpMLineIndex,
-            },
-          })
-        );
-      }
-    };
-
-    pc.oniceconnectionstatechange = () => {
-      const state = pc.iceConnectionState;
-      if (state === 'connected' || state === 'completed') {
+    singleClient = createRoomClient({
+      roomId: currentRoomId,
+      pin: currentPin,
+      videoEl: els.remoteVideo,
+      onAuthError: (msg) => {
+        stopSingleClient();
+        els.connectBtn.disabled = false;
+        setStatus('error', 'PIN required');
+        showError(msg);
+        els.pinInput.focus();
+      },
+      onRoomError: (msg) => {
+        stopSingleClient();
+        els.connectBtn.disabled = false;
+        setStatus('error', 'Camera offline');
+        showError(msg);
+      },
+      onJoined: (msg) => {
+        videoRotation = getRoomRotation(currentRoomId);
+        els.connectCard.hidden = true;
+        els.multiStage.hidden = true;
+        els.viewerStage.hidden = false;
+        els.disconnectBtn.hidden = false;
+        els.saveCurrentRoomBtn.hidden = false;
+        els.multiViewNavBtn.hidden = false;
+        els.deviceBadge.hidden = false;
+        els.deviceBadge.textContent = currentLabel || msg.deviceName || currentRoomId;
+        els.waitingBanner.hidden = false;
+        els.waitingText.textContent = 'Waiting for video & audio stream from camera...';
+        els.liveChip.classList.remove('is-live');
+        els.liveLabel.textContent = 'CONNECTING';
+        setStatus('connecting', 'Negotiating WebRTC...');
+        applyVideoRotation();
+        updateSpeakerUI();
+      },
+      onLive: () => {
         els.waitingBanner.hidden = true;
         els.liveChip.classList.add('is-live');
         els.liveLabel.textContent = 'LIVE';
         setStatus('live', `Live • ${currentRoomId}`);
-      } else if (state === 'checking') {
+        applyVideoRotation();
+      },
+      onCameraStatus: (st) => applyCameraStatus(st),
+      onStateMessage: (dotState, text) => {
+        if (dotState === 'error') {
+          els.waitingBanner.hidden = false;
+          els.waitingText.textContent = text;
+          els.liveChip.classList.remove('is-live');
+          els.liveLabel.textContent = 'ERROR';
+          setStatus('error', text);
+        } else {
+          els.waitingBanner.hidden = false;
+          els.waitingText.textContent = text;
+          setStatus('connecting', text);
+        }
+      },
+      onOffline: (text) => {
+        if (els.viewerStage.hidden) {
+          els.connectBtn.disabled = false;
+          return;
+        }
         els.waitingBanner.hidden = false;
-        els.waitingText.textContent = 'Connecting media route (ICE checking)...';
-        setStatus('connecting', 'Connecting stream...');
-      } else if (state === 'disconnected') {
-        els.waitingBanner.hidden = false;
-        els.waitingText.textContent = 'Media route interrupted, reconnecting...';
-        setStatus('connecting', 'Reconnecting stream...');
-      } else if (state === 'failed') {
-        els.waitingBanner.hidden = false;
-        els.waitingText.textContent = 'ICE connection failed. Check TURN credentials or firewall.';
+        els.waitingText.textContent = text;
         els.liveChip.classList.remove('is-live');
-        els.liveLabel.textContent = 'FAILED';
-        setStatus('error', 'Connection failed');
-      }
-    };
+        els.liveLabel.textContent = 'OFFLINE';
+        setStatus('error', 'Camera offline');
+      },
+    });
+    singleClient.start();
   }
 
-  async function handleSignal(payload) {
-    if (payload.sdpType === 'offer') {
-      if (!pc || pc.signalingState === 'closed' || remoteDescSet) {
-        createPeerConnection(lastIceServers);
-      }
-      await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: payload.sdp }));
-      remoteDescSet = true;
-      for (const cand of pendingIceCandidates) {
-        try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch {}
-      }
-      pendingIceCandidates = [];
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      ws.send(
-        JSON.stringify({
-          type: 'signal',
-          payload: { sdpType: 'answer', sdp: answer.sdp },
-        })
-      );
-    } else if (payload.candidate) {
-      if (!pc) return;
-      const candObj = {
-        candidate: payload.candidate,
-        sdpMid: payload.sdpMid,
-        sdpMLineIndex: payload.sdpMLineIndex,
-      };
-      if (remoteDescSet) {
-        try { await pc.addIceCandidate(new RTCIceCandidate(candObj)); } catch {}
-      } else {
-        pendingIceCandidates.push(candObj);
-      }
+  // --- Saved Rooms UI ---
+  function renderSavedRoomsList() {
+    const rooms = loadSavedRooms();
+    els.savedRoomsSection.hidden = rooms.length === 0;
+    els.savedRoomsList.innerHTML = '';
+
+    for (const room of rooms) {
+      const item = document.createElement('div');
+      item.className = 'saved-room-item';
+
+      const meta = document.createElement('div');
+      meta.className = 'saved-room-meta';
+      const title = document.createElement('div');
+      title.className = 'saved-room-name';
+      title.textContent = room.label || room.roomId;
+      const sub = document.createElement('div');
+      sub.className = 'saved-room-id';
+      sub.textContent = room.roomId + (room.pin ? ' • PIN saved' : ' • Ask PIN');
+      meta.append(title, sub);
+
+      const actions = document.createElement('div');
+      actions.className = 'saved-room-actions';
+
+      const watchBtn = document.createElement('button');
+      watchBtn.type = 'button';
+      watchBtn.className = 'tile-btn';
+      watchBtn.textContent = 'Watch';
+      watchBtn.addEventListener('click', () => {
+        els.roomInput.value = room.roomId;
+        els.pinInput.value = room.pin || '';
+        els.labelInput.value = room.label || '';
+        connectToRoom(room.roomId, room.pin || '', room.label || '');
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'tile-btn';
+      delBtn.textContent = '✕';
+      delBtn.title = 'Remove saved room';
+      delBtn.addEventListener('click', () => removeSavedRoom(room.roomId));
+
+      actions.append(watchBtn, delBtn);
+      item.append(meta, actions);
+      els.savedRoomsList.appendChild(item);
     }
   }
 
-  function connectToRoom(roomId, pin) {
-    clearError();
-    disconnectAll(false);
-    userIntentDisconnect = false;
-    currentRoomId = roomId.trim();
-    currentPin = (pin || '').trim();
-    els.connectBtn.disabled = true;
-    setStatus('connecting', 'Connecting to signaling server...');
+  // --- Multi-View Grid Logic ---
+  function openMultiView(roomsToLoad) {
+    stopSingleClient();
+    stopAllGridTiles();
 
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${proto}//${location.host}/ws`);
+    els.connectCard.hidden = true;
+    els.viewerStage.hidden = true;
+    els.multiStage.hidden = false;
+    els.disconnectBtn.hidden = false;
+    els.saveCurrentRoomBtn.hidden = true;
+    els.multiViewNavBtn.hidden = true;
+    els.deviceBadge.hidden = true;
+    els.batteryBadge.hidden = true;
+    els.viewersBadge.hidden = true;
+    setStatus('live', 'Multi-Camera Grid');
 
-    ws.onopen = () => {
-      const pinHash = currentPin ? sha256Hex(`${currentRoomId}:${currentPin}`) : '';
-      ws.send(
-        JSON.stringify({
-          type: 'join_viewer',
-          roomId: currentRoomId,
-          pinHash,
-        })
-      );
-      heartbeatTimer = setInterval(() => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'ping' }));
-        }
-      }, 20000);
-    };
-
-    ws.onmessage = async (event) => {
-      let msg;
-      try { msg = JSON.parse(event.data); } catch { return; }
-
-      switch (msg.type) {
-        case 'auth_required':
-          els.connectBtn.disabled = false;
-          setStatus('error', 'PIN required');
-          showError(`"${msg.deviceName || currentRoomId}" requires a PIN to watch.`);
-          els.pinInput.focus();
-          break;
-
-        case 'auth_failed':
-          els.connectBtn.disabled = false;
-          setStatus('error', 'PIN rejected');
-          showError(msg.message || 'Incorrect PIN.');
-          els.pinInput.select();
-          break;
-
-        case 'room_error':
-          els.connectBtn.disabled = false;
-          setStatus('error', 'Camera offline');
-          showError(msg.message || 'Camera is offline.');
-          break;
-
-        case 'joined':
-          lastIceServers = msg.iceServers || [];
-          try {
-            videoRotation = Number(localStorage.getItem(`pocketcam_rot_${currentRoomId}`) || 0) % 360;
-          } catch {
-            videoRotation = 0;
-          }
-          els.connectCard.hidden = true;
-          els.viewerStage.hidden = false;
-          els.disconnectBtn.hidden = false;
-          els.deviceBadge.hidden = false;
-          els.deviceBadge.textContent = msg.deviceName || currentRoomId;
-          els.waitingBanner.hidden = false;
-          els.waitingText.textContent = 'Waiting for video & audio stream from camera...';
-          els.liveChip.classList.remove('is-live');
-          els.liveLabel.textContent = 'CONNECTING';
-          setStatus('connecting', 'Negotiating WebRTC...');
-          createPeerConnection(lastIceServers);
-          applyVideoRotation();
-          updateSpeakerUI();
-          break;
-
-        case 'signal':
-          try {
-            await handleSignal(msg.payload);
-          } catch (err) {
-            els.waitingBanner.hidden = false;
-            els.waitingText.textContent = `WebRTC handshake error: ${err.message}`;
-            setStatus('error', 'Handshake error');
-          }
-          break;
-
-        case 'control':
-          if (msg.payload && msg.payload.action === 'status') {
-            applyCameraStatus(msg.payload);
-          }
-          break;
-
-        case 'camera_offline':
-          closePeerConnection();
-          els.waitingBanner.hidden = false;
-          els.waitingText.textContent = 'Camera went offline. Waiting for it to reconnect...';
-          els.liveChip.classList.remove('is-live');
-          els.liveLabel.textContent = 'OFFLINE';
-          setStatus('error', 'Camera offline');
-          break;
-      }
-    };
-
-    ws.onclose = () => {
-      if (heartbeatTimer) {
-        clearInterval(heartbeatTimer);
-        heartbeatTimer = null;
-      }
-      if (!userIntentDisconnect && !els.viewerStage.hidden) {
-        setStatus('error', 'Signaling disconnected');
-        els.waitingBanner.hidden = false;
-        els.waitingText.textContent = 'Connection lost. Click Disconnect and try again.';
-      } else {
-        els.connectBtn.disabled = false;
-      }
-    };
+    const rooms = roomsToLoad || loadSavedRooms();
+    els.multiEmptyState.hidden = rooms.length > 0;
+    for (const r of rooms) {
+      addGridTile(r.roomId, r.pin || '', r.label || r.roomId);
+    }
   }
 
-  // UI listeners
+  function updateMultiCount() {
+    const count = gridTiles.size;
+    els.multiCountBadge.textContent = `${count} room${count === 1 ? '' : 's'}`;
+    els.multiEmptyState.hidden = count > 0;
+  }
+
+  function addGridTile(roomId, pin, label) {
+    const cleanId = roomId.trim();
+    if (!cleanId) return;
+    if (gridTiles.has(cleanId)) {
+      const existing = gridTiles.get(cleanId);
+      existing.client.stop();
+      existing.el.remove();
+      gridTiles.delete(cleanId);
+    }
+
+    const tileEl = document.createElement('div');
+    tileEl.className = 'multi-tile';
+
+    const wrap = document.createElement('div');
+    wrap.className = 'multi-tile-video-wrap';
+
+    const videoEl = document.createElement('video');
+    videoEl.autoplay = true;
+    videoEl.playsInline = true;
+    videoEl.muted = true;
+
+    const topOverlay = document.createElement('div');
+    topOverlay.className = 'multi-tile-top';
+
+    const liveChip = document.createElement('div');
+    liveChip.className = 'live-chip';
+    liveChip.innerHTML = '<span class="pulse"></span><span>CONNECTING</span>';
+    const chipText = liveChip.querySelector('span:last-child');
+
+    const batteryPill = document.createElement('span');
+    batteryPill.className = 'lens-chip';
+    batteryPill.textContent = cleanId;
+    topOverlay.append(liveChip, batteryPill);
+
+    const statusOverlay = document.createElement('div');
+    statusOverlay.className = 'multi-tile-status';
+    const statusText = document.createElement('div');
+    statusText.textContent = 'Connecting...';
+
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'tile-btn';
+    retryBtn.textContent = 'Retry';
+    retryBtn.hidden = true;
+
+    const pinForm = document.createElement('form');
+    pinForm.className = 'tile-pin-form';
+    pinForm.hidden = true;
+    pinForm.innerHTML =
+      '<input type="password" inputmode="numeric" placeholder="Enter PIN" required />' +
+      '<button type="submit" class="btn-send">Unlock</button>';
+
+    statusOverlay.append(statusText, pinForm, retryBtn);
+    wrap.append(videoEl, topOverlay, statusOverlay);
+
+    const bar = document.createElement('div');
+    bar.className = 'multi-tile-bar';
+
+    const titleBox = document.createElement('div');
+    titleBox.className = 'multi-tile-title';
+    const titleStrong = document.createElement('strong');
+    titleStrong.textContent = label || cleanId;
+    const titleSub = document.createElement('span');
+    titleSub.textContent = cleanId;
+    titleBox.append(titleStrong, titleSub);
+
+    const actions = document.createElement('div');
+    actions.className = 'multi-tile-actions';
+
+    const speakerBtn = document.createElement('button');
+    speakerBtn.type = 'button';
+    speakerBtn.className = 'tile-btn';
+    speakerBtn.textContent = '🔇';
+    speakerBtn.title = 'Toggle Speaker';
+
+    const flipBtn = document.createElement('button');
+    flipBtn.type = 'button';
+    flipBtn.className = 'tile-btn';
+    flipBtn.textContent = '🔄';
+    flipBtn.title = 'Flip Camera';
+
+    const flashBtn = document.createElement('button');
+    flashBtn.type = 'button';
+    flashBtn.className = 'tile-btn';
+    flashBtn.textContent = '🔦';
+    flashBtn.title = 'Toggle Flash';
+
+    const rotateBtn = document.createElement('button');
+    rotateBtn.type = 'button';
+    rotateBtn.className = 'tile-btn';
+    rotateBtn.textContent = '↻';
+    rotateBtn.title = 'Rotate 90°';
+
+    const snapBtn = document.createElement('button');
+    snapBtn.type = 'button';
+    snapBtn.className = 'tile-btn';
+    snapBtn.textContent = '📸';
+    snapBtn.title = 'Snapshot';
+
+    const expandBtn = document.createElement('button');
+    expandBtn.type = 'button';
+    expandBtn.className = 'tile-btn';
+    expandBtn.textContent = '⤢';
+    expandBtn.title = 'Open Full Controls';
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'tile-btn';
+    closeBtn.textContent = '✕';
+    closeBtn.title = 'Remove Tile';
+
+    actions.append(speakerBtn, flipBtn, flashBtn, rotateBtn, snapBtn, expandBtn, closeBtn);
+    bar.append(titleBox, actions);
+    tileEl.append(wrap, bar);
+    els.multiGrid.appendChild(tileEl);
+
+    let tilePin = pin;
+    let tileRot = getRoomRotation(cleanId);
+    let tileState = { source: 'camera', torchEnabled: false, hasFlash: false };
+
+    const applyTileRot = () => applyElementRotation(wrap, videoEl, tileRot);
+
+    const client = createRoomClient({
+      roomId: cleanId,
+      pin: tilePin,
+      videoEl,
+      onJoined: (msg) => {
+        statusOverlay.hidden = false;
+        pinForm.hidden = true;
+        retryBtn.hidden = true;
+        statusText.textContent = 'Waiting for stream...';
+        if (!label || label === cleanId) {
+          titleStrong.textContent = msg.deviceName || cleanId;
+        }
+        applyTileRot();
+      },
+      onAuthError: (msg) => {
+        statusOverlay.hidden = false;
+        statusText.textContent = msg;
+        pinForm.hidden = false;
+        retryBtn.hidden = true;
+        liveChip.classList.remove('is-live');
+        chipText.textContent = 'LOCKED';
+      },
+      onRoomError: (msg) => {
+        statusOverlay.hidden = false;
+        statusText.textContent = msg;
+        pinForm.hidden = true;
+        retryBtn.hidden = false;
+        liveChip.classList.remove('is-live');
+        chipText.textContent = 'OFFLINE';
+      },
+      onLive: () => {
+        statusOverlay.hidden = true;
+        pinForm.hidden = true;
+        retryBtn.hidden = true;
+        liveChip.classList.add('is-live');
+        chipText.textContent = 'LIVE';
+        applyTileRot();
+      },
+      onCameraStatus: (st) => {
+        tileState = { ...tileState, ...st };
+        const isScreen = tileState.source === 'screen';
+        flipBtn.disabled = isScreen;
+        flashBtn.disabled = isScreen || !tileState.hasFlash;
+        flashBtn.classList.toggle('active', !isScreen && Boolean(tileState.torchEnabled));
+        const bat =
+          typeof tileState.batteryLevel === 'number' && tileState.batteryLevel >= 0
+            ? `${tileState.isCharging ? '⚡' : '🔋'}${tileState.batteryLevel}%`
+            : '';
+        batteryPill.textContent = [isScreen ? 'Screen' : tileState.lens === 'front' ? 'Front' : 'Back', bat]
+          .filter(Boolean)
+          .join(' • ');
+      },
+      onStateMessage: (kind, msg) => {
+        statusOverlay.hidden = false;
+        statusText.textContent = msg;
+        retryBtn.hidden = kind !== 'error';
+      },
+      onOffline: (msg) => {
+        statusOverlay.hidden = false;
+        statusText.textContent = msg;
+        retryBtn.hidden = false;
+        liveChip.classList.remove('is-live');
+        chipText.textContent = 'OFFLINE';
+      },
+    });
+
+    pinForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const inputVal = pinForm.querySelector('input').value.trim();
+      if (!inputVal) return;
+      tilePin = inputVal;
+      upsertSavedRoom(cleanId, tilePin, titleStrong.textContent);
+      client.stop();
+      addGridTile(cleanId, tilePin, titleStrong.textContent);
+    });
+
+    retryBtn.addEventListener('click', () => {
+      client.stop();
+      client.start();
+    });
+
+    speakerBtn.addEventListener('click', () => {
+      videoEl.muted = !videoEl.muted;
+      if (!videoEl.muted) videoEl.play().catch(() => {});
+      speakerBtn.textContent = videoEl.muted ? '🔇' : '🔊';
+      speakerBtn.classList.toggle('active', !videoEl.muted);
+    });
+
+    flipBtn.addEventListener('click', () => client.sendControl({ action: 'switch_camera' }));
+    flashBtn.addEventListener('click', () =>
+      client.sendControl({ action: 'toggle_torch', enabled: !tileState.torchEnabled })
+    );
+
+    rotateBtn.addEventListener('click', () => {
+      tileRot = (tileRot + 90) % 360;
+      setRoomRotation(cleanId, tileRot);
+      applyTileRot();
+    });
+
+    snapBtn.addEventListener('click', () => downloadSnapshot(videoEl, cleanId, tileRot));
+
+    expandBtn.addEventListener('click', () => {
+      connectToRoom(cleanId, tilePin, titleStrong.textContent);
+    });
+
+    closeBtn.addEventListener('click', () => {
+      client.stop();
+      tileEl.remove();
+      gridTiles.delete(cleanId);
+      updateMultiCount();
+    });
+
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(() => applyTileRot()).observe(wrap);
+    }
+
+    gridTiles.set(cleanId, { el: tileEl, client });
+    updateMultiCount();
+    client.start();
+  }
+
+  // --- UI Event Listeners ---
   els.connectForm.addEventListener('submit', (e) => {
     e.preventDefault();
     const roomId = els.roomInput.value.trim();
     if (!roomId) return;
-    connectToRoom(roomId, els.pinInput.value);
+    const pin = els.pinInput.value.trim();
+    const label = els.labelInput.value.trim();
+    if (els.saveRoomCheckbox.checked) {
+      upsertSavedRoom(roomId, pin, label);
+    }
+    connectToRoom(roomId, pin, label);
   });
 
-  els.disconnectBtn.addEventListener('click', () => disconnectAll(true));
+  els.disconnectBtn.addEventListener('click', showConnectHome);
+
+  els.saveCurrentRoomBtn.addEventListener('click', () => {
+    if (!currentRoomId) return;
+    const chosenLabel = window.prompt(
+      'Enter a label for this camera room:',
+      currentLabel || els.deviceBadge.textContent || currentRoomId
+    );
+    if (chosenLabel === null) return;
+    currentLabel = chosenLabel.trim() || currentRoomId;
+    els.deviceBadge.textContent = currentLabel;
+    upsertSavedRoom(currentRoomId, currentPin, currentLabel);
+  });
+
+  els.multiViewNavBtn.addEventListener('click', () => openMultiView());
+  els.watchAllSavedBtn.addEventListener('click', () => openMultiView());
+  els.multiBackBtn.addEventListener('click', showConnectHome);
+
+  els.multiAddForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const roomId = els.multiRoomInput.value.trim();
+    if (!roomId) return;
+    const pin = els.multiPinInput.value.trim();
+    const label = els.multiLabelInput.value.trim();
+    upsertSavedRoom(roomId, pin, label);
+    addGridTile(roomId, pin, label);
+    els.multiRoomInput.value = '';
+    els.multiPinInput.value = '';
+    els.multiLabelInput.value = '';
+  });
 
   function toggleSpeaker() {
     els.remoteVideo.muted = !els.remoteVideo.muted;
@@ -567,24 +1091,20 @@
   });
 
   els.micBtn.addEventListener('click', () => {
-    sendControl({ action: 'set_mic', enabled: !cameraState.micEnabled });
+    singleClient?.sendControl({ action: 'set_mic', enabled: !cameraState.micEnabled });
   });
 
   els.switchCamBtn.addEventListener('click', () => {
-    sendControl({ action: 'switch_camera' });
+    singleClient?.sendControl({ action: 'switch_camera' });
   });
 
   els.torchBtn.addEventListener('click', () => {
-    sendControl({ action: 'toggle_torch', enabled: !cameraState.torchEnabled });
+    singleClient?.sendControl({ action: 'toggle_torch', enabled: !cameraState.torchEnabled });
   });
 
   els.rotateBtn.addEventListener('click', () => {
     videoRotation = (videoRotation + 90) % 360;
-    try {
-      if (currentRoomId) {
-        localStorage.setItem(`pocketcam_rot_${currentRoomId}`, String(videoRotation));
-      }
-    } catch {}
+    setRoomRotation(currentRoomId, videoRotation);
     applyVideoRotation();
   });
 
@@ -599,26 +1119,12 @@
     els.zoomValue.textContent = ratio.toFixed(1) + 'x';
     clearTimeout(zoomDebounceTimer);
     zoomDebounceTimer = setTimeout(() => {
-      sendControl({ action: 'set_zoom', ratio });
+      singleClient?.sendControl({ action: 'set_zoom', ratio });
     }, 45);
   });
 
   els.snapshotBtn.addEventListener('click', () => {
-    const video = els.remoteVideo;
-    if (!video.videoWidth || !video.videoHeight) return;
-    const rot = ((videoRotation % 360) + 360) % 360;
-    const swap = rot === 90 || rot === 270;
-    const canvas = document.createElement('canvas');
-    canvas.width = swap ? video.videoHeight : video.videoWidth;
-    canvas.height = swap ? video.videoWidth : video.videoHeight;
-    const ctx = canvas.getContext('2d');
-    ctx.translate(canvas.width / 2, canvas.height / 2);
-    ctx.rotate((rot * Math.PI) / 180);
-    ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2);
-    const link = document.createElement('a');
-    link.download = `pocketcam-${currentRoomId}-${Date.now()}.png`;
-    link.href = canvas.toDataURL('image/png');
-    link.click();
+    downloadSnapshot(els.remoteVideo, currentRoomId, videoRotation);
   });
 
   els.fullscreenBtn.addEventListener('click', () => {
@@ -628,23 +1134,6 @@
       document.exitFullscreen?.().catch(() => {});
     }
   });
-
-  function isRemoteTouchInteractive() {
-    return (
-      cameraState.source === 'screen' &&
-      Boolean(cameraState.remoteControlEnabled) &&
-      remoteTouchActive
-    );
-  }
-
-  function updateTouchOverlayUI() {
-    const canTouch = isRemoteTouchInteractive();
-    els.videoFrame.classList.toggle('touch-active', canTouch);
-    els.remoteTouchToggleBtn.classList.toggle('active', remoteTouchActive);
-    els.remoteTouchToggleBtn.textContent = remoteTouchActive
-      ? 'Touch Control: ON'
-      : 'Touch Control: OFF';
-  }
 
   function mapClientPointToNormalized(clientX, clientY) {
     const video = els.remoteVideo;
@@ -727,12 +1216,12 @@
     const distPx = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
     if (distPx < 12) {
       showTapRipple(start.clientX, start.clientY);
-      sendControl({ action: 'touch_tap', nx: start.nx, ny: start.ny });
+      singleClient?.sendControl({ action: 'touch_tap', nx: start.nx, ny: start.ny });
     } else {
       const endMapped = mapClientPointToNormalized(e.clientX, e.clientY);
       if (!endMapped) return;
       const durationMs = Math.max(120, Math.min(900, Date.now() - start.ts));
-      sendControl({
+      singleClient?.sendControl({
         action: 'touch_swipe',
         x1: start.nx,
         y1: start.ny,
@@ -760,7 +1249,7 @@
       const delta = e.deltaY > 0 ? -0.18 : 0.18;
       const y1 = Math.max(0.08, Math.min(0.92, mapped.ny - delta / 2));
       const y2 = Math.max(0.08, Math.min(0.92, mapped.ny + delta / 2));
-      sendControl({
+      singleClient?.sendControl({
         action: 'touch_swipe',
         x1: mapped.nx,
         y1,
@@ -779,7 +1268,7 @@
 
   document.querySelectorAll('[data-nav]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      sendControl({ action: 'nav_action', button: btn.getAttribute('data-nav') });
+      singleClient?.sendControl({ action: 'nav_action', button: btn.getAttribute('data-nav') });
     });
   });
 
@@ -787,21 +1276,25 @@
     e.preventDefault();
     const text = els.remoteTextInput.value;
     if (!text) return;
-    sendControl({ action: 'input_text', text });
+    singleClient?.sendControl({ action: 'input_text', text });
     els.remoteTextInput.value = '';
   });
 
   // Auto-fill Room ID from /watch/:roomId or ?room=...
+  renderSavedRoomsList();
   const match = location.pathname.match(/^\/watch\/([a-zA-Z0-9_-]{3,48})$/);
   const params = new URLSearchParams(location.search);
   const urlRoom = match ? match[1] : params.get('room');
   const urlPin = params.get('pin');
   if (urlRoom) {
     els.roomInput.value = urlRoom;
+    const savedMatch = loadSavedRooms().find((r) => r.roomId === urlRoom);
+    const initialPin = urlPin || savedMatch?.pin || '';
+    if (initialPin) els.pinInput.value = initialPin;
+    if (savedMatch?.label) els.labelInput.value = savedMatch.label;
     if (urlPin) {
-      els.pinInput.value = urlPin;
       history.replaceState(null, '', `/watch/${urlRoom}`);
     }
-    connectToRoom(urlRoom, urlPin || '');
+    connectToRoom(urlRoom, initialPin, savedMatch?.label || '');
   }
 })();

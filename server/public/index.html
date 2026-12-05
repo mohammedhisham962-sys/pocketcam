@@ -20,12 +20,14 @@
         <span class="pill" id="deviceBadge" hidden>Camera</span>
         <span class="pill" id="batteryBadge" hidden>--%</span>
         <span class="pill" id="viewersBadge" hidden>1 watching</span>
+        <button class="btn-ghost btn-sm" id="saveCurrentRoomBtn" hidden>Save Room</button>
+        <button class="btn-ghost btn-sm" id="multiViewNavBtn">Multi-View Grid</button>
         <button class="btn-ghost btn-sm" id="disconnectBtn" hidden>Disconnect</button>
       </div>
     </header>
 
-    <!-- Connect / Room Card -->
     <main class="main-area">
+      <!-- Connect / Room Card -->
       <section class="card connect-card" id="connectCard">
         <div class="card-header">
           <div class="icon-badge">
@@ -36,7 +38,7 @@
           </div>
           <div>
             <h2>Connect to Camera</h2>
-            <p class="muted">Enter the Room ID shown on your Android camera phone.</p>
+            <p class="muted">Enter the Room ID and PIN shown on your Android device.</p>
           </div>
         </div>
 
@@ -55,7 +57,7 @@
           </label>
 
           <label class="field" id="pinField">
-            <span>Access PIN <small class="muted">(if enabled on camera)</small></span>
+            <span>Access PIN <small class="muted">(if enabled on device)</small></span>
             <input
               id="pinInput"
               type="password"
@@ -65,15 +67,40 @@
             />
           </label>
 
+          <label class="field">
+            <span>Device Label <small class="muted">(optional, saved in this browser)</small></span>
+            <input
+              id="labelInput"
+              type="text"
+              placeholder="e.g. Front Door, Garage, Desk Phone"
+              autocomplete="off"
+            />
+          </label>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="saveRoomCheckbox" checked />
+            <span>Save room to this browser (remember PIN locally)</span>
+          </label>
+
           <div class="alert error" id="connectError" hidden></div>
 
           <button type="submit" class="btn-primary" id="connectBtn">
             Watch Live Stream
           </button>
         </form>
+
+        <div class="saved-rooms" id="savedRoomsSection" hidden>
+          <div class="saved-rooms-header">
+            <h3>Saved Rooms</h3>
+            <button type="button" class="btn-ghost btn-sm" id="watchAllSavedBtn">
+              Open All in Grid
+            </button>
+          </div>
+          <div class="saved-rooms-list" id="savedRoomsList"></div>
+        </div>
       </section>
 
-      <!-- Live Stream Stage -->
+      <!-- Single Live Stream Stage -->
       <section class="viewer-stage" id="viewerStage" hidden>
         <div class="video-frame" id="videoFrame">
           <video id="remoteVideo" autoplay playsinline muted></video>
@@ -174,6 +201,29 @@
             </form>
           </div>
         </div>
+      </section>
+
+      <!-- Multi-View Grid Stage -->
+      <section class="multi-stage" id="multiStage" hidden>
+        <div class="multi-toolbar">
+          <div class="multi-toolbar-left">
+            <h2>Multi-Camera Grid</h2>
+            <span class="pill" id="multiCountBadge">0 rooms</span>
+          </div>
+          <form class="multi-add-form" id="multiAddForm">
+            <input id="multiLabelInput" type="text" placeholder="Label (optional)" autocomplete="off" />
+            <input id="multiRoomInput" type="text" placeholder="Room ID (e.g. cam-abc123)" autocomplete="off" required />
+            <input id="multiPinInput" type="password" inputmode="numeric" placeholder="PIN" autocomplete="off" />
+            <button type="submit" class="btn-send">+ Add Room</button>
+            <button type="button" class="btn-ghost" id="multiBackBtn">Single Connect</button>
+          </form>
+        </div>
+
+        <div class="multi-empty" id="multiEmptyState" hidden>
+          <p>No rooms added yet. Enter a Room ID &amp; PIN above to monitor multiple cameras side-by-side.</p>
+        </div>
+
+        <div class="multi-grid" id="multiGrid"></div>
       </section>
     </main>
   </div>
