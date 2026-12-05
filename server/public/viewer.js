@@ -104,6 +104,8 @@
     switchCamBtn: document.getElementById('switchCamBtn'),
     torchBtn: document.getElementById('torchBtn'),
     torchLabel: document.getElementById('torchLabel'),
+    rotateBtn: document.getElementById('rotateBtn'),
+    rotateLabel: document.getElementById('rotateLabel'),
     snapshotBtn: document.getElementById('snapshotBtn'),
     fullscreenBtn: document.getElementById('fullscreenBtn'),
     zoomSlider: document.getElementById('zoomSlider'),
@@ -120,6 +122,7 @@
   let pendingIceCandidates = [];
   let heartbeatTimer = null;
   let userIntentDisconnect = false;
+  let videoRotation = 0;
   let cameraState = {
     lens: 'back',
     torchEnabled: false,
@@ -144,6 +147,30 @@
   function clearError() {
     els.connectError.hidden = true;
     els.connectError.textContent = '';
+  }
+
+  function applyVideoRotation() {
+    const rot = ((videoRotation % 360) + 360) % 360;
+    els.rotateLabel.textContent = `Rotate ${rot}°`;
+    els.rotateBtn.classList.toggle('active', rot !== 0);
+
+    const frameW = els.videoFrame.clientWidth;
+    const frameH = els.videoFrame.clientHeight;
+    if ((rot === 90 || rot === 270) && frameW > 0 && frameH > 0) {
+      els.remoteVideo.style.width = `${frameH}px`;
+      els.remoteVideo.style.height = `${frameW}px`;
+      els.remoteVideo.style.maxWidth = 'none';
+      els.remoteVideo.style.maxHeight = 'none';
+      els.remoteVideo.style.flexShrink = '0';
+      els.remoteVideo.style.transform = `rotate(${rot}deg)`;
+    } else {
+      els.remoteVideo.style.width = '100%';
+      els.remoteVideo.style.height = '100%';
+      els.remoteVideo.style.maxWidth = '';
+      els.remoteVideo.style.maxHeight = '';
+      els.remoteVideo.style.flexShrink = '';
+      els.remoteVideo.style.transform = rot === 180 ? 'rotate(180deg)' : '';
+    }
   }
 
   function updateSpeakerUI() {
@@ -269,6 +296,7 @@
       els.liveChip.classList.add('is-live');
       els.liveLabel.textContent = 'LIVE';
       setStatus('live', `Live • ${currentRoomId}`);
+      applyVideoRotation();
     };
 
     pc.ondatachannel = (event) => {
@@ -417,6 +445,11 @@
 
         case 'joined':
           lastIceServers = msg.iceServers || [];
+          try {
+            videoRotation = Number(localStorage.getItem(`pocketcam_rot_${currentRoomId}`) || 0) % 360;
+          } catch {
+            videoRotation = 0;
+          }
           els.connectCard.hidden = true;
           els.viewerStage.hidden = false;
           els.disconnectBtn.hidden = false;
@@ -428,6 +461,7 @@
           els.liveLabel.textContent = 'CONNECTING';
           setStatus('connecting', 'Negotiating WebRTC...');
           createPeerConnection(lastIceServers);
+          applyVideoRotation();
           updateSpeakerUI();
           break;
 
@@ -510,6 +544,22 @@
     sendControl({ action: 'toggle_torch', enabled: !cameraState.torchEnabled });
   });
 
+  els.rotateBtn.addEventListener('click', () => {
+    videoRotation = (videoRotation + 90) % 360;
+    try {
+      if (currentRoomId) {
+        localStorage.setItem(`pocketcam_rot_${currentRoomId}`, String(videoRotation));
+      }
+    } catch {}
+    applyVideoRotation();
+  });
+
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => applyVideoRotation()).observe(els.videoFrame);
+  }
+  window.addEventListener('resize', applyVideoRotation);
+  document.addEventListener('fullscreenchange', () => setTimeout(applyVideoRotation, 50));
+
   els.zoomSlider.addEventListener('input', () => {
     const ratio = Number(els.zoomSlider.value);
     els.zoomValue.textContent = ratio.toFixed(1) + 'x';
@@ -522,10 +572,15 @@
   els.snapshotBtn.addEventListener('click', () => {
     const video = els.remoteVideo;
     if (!video.videoWidth || !video.videoHeight) return;
+    const rot = ((videoRotation % 360) + 360) % 360;
+    const swap = rot === 90 || rot === 270;
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    canvas.getContext('2d').drawImage(video, 0, 0);
+    canvas.width = swap ? video.videoHeight : video.videoWidth;
+    canvas.height = swap ? video.videoWidth : video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate((rot * Math.PI) / 180);
+    ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2);
     const link = document.createElement('a');
     link.download = `pocketcam-${currentRoomId}-${Date.now()}.png`;
     link.href = canvas.toDataURL('image/png');

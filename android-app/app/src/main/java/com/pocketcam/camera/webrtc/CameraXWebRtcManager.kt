@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.util.Size
+import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -87,6 +88,9 @@ class CameraXWebRtcManager(
 
     private var cameraProvider: ProcessCameraProvider? = null
     private var activeCamera: Camera? = null
+    private var activePreview: Preview? = null
+    private var orientationListener: OrientationEventListener? = null
+    private var lastTargetRotation: Int = Surface.ROTATION_0
 
     private var currentLens: CameraLens = CameraLens.BACK
     private var torchEnabled: Boolean = false
@@ -149,6 +153,26 @@ class CameraXWebRtcManager(
         attachedRenderer?.let { renderer ->
             localVideoTrack?.addSink(renderer)
             renderer.setMirror(currentLens == CameraLens.FRONT)
+        }
+
+        orientationListener = object : OrientationEventListener(context.applicationContext) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val rotation = when {
+                    orientation >= 315 || orientation < 45 -> Surface.ROTATION_0
+                    orientation in 45..134 -> Surface.ROTATION_270
+                    orientation in 135..224 -> Surface.ROTATION_180
+                    else -> Surface.ROTATION_90
+                }
+                if (rotation != lastTargetRotation) {
+                    lastTargetRotation = rotation
+                    runOnMain {
+                        activePreview?.targetRotation = rotation
+                    }
+                }
+            }
+        }.apply {
+            if (canDetectOrientation()) enable()
         }
 
         bindCamera()
@@ -214,7 +238,9 @@ class CameraXWebRtcManager(
 
                 val preview = Preview.Builder()
                     .setResolutionSelector(resolutionSelector)
+                    .setTargetRotation(lastTargetRotation)
                     .build()
+                activePreview = preview
 
                 preview.setSurfaceProvider(ContextCompat.getMainExecutor(context)) { request ->
                     val helper = surfaceTextureHelper
@@ -472,6 +498,9 @@ class CameraXWebRtcManager(
 
     fun stopAndRelease() {
         started = false
+        orientationListener?.disable()
+        orientationListener = null
+        activePreview = null
         for (viewerId in peers.keys.toList()) {
             removeViewer(viewerId)
         }

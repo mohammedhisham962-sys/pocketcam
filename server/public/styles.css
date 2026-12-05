@@ -262,6 +262,7 @@ html, body {
   height: 100%;
   object-fit: contain;
   background: #04070d;
+  transform-origin: center center;
 }
 
 .video-overlay-top {
@@ -364,7 +365,7 @@ html, body {
 
 .controls-row {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
   gap: 8px;
 }
 
@@ -436,7 +437,7 @@ html, body {
 
 @media (max-width: 680px) {
   .controls-row {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
   }
   .video-frame {
     aspect-ratio: 3 / 4;
