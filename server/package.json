@@ -1,0 +1,18 @@
+{
+  "name": "pocketcam-signaling-server",
+  "version": "1.0.0",
+  "description": "WebRTC signaling server and responsive web viewer for PocketCam Android security camera",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node test/signaling.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "ws": "^8.18.0"
+  }
+}

@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">PocketCam</string>
+    <string name="notification_channel_name">Camera Streaming Service</string>
+    <string name="notification_channel_desc">Keeps live video and audio streaming active even when dimmed or in background.</string>
+</resources>

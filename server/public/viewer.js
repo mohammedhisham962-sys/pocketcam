@@ -1,0 +1,529 @@
+(() => {
+  // Pure-JS SHA-256 so PIN hashing works over both HTTPS and LAN HTTP
+  function sha256Hex(ascii) {
+    function rightRotate(value, amount) {
+      return (value >>> amount) | (value << (32 - amount));
+    }
+    const mathPow = Math.pow;
+    const maxWord = mathPow(2, 32);
+    let result = '';
+    const words = [];
+    const utf8 = unescape(encodeURIComponent(ascii));
+    const asciiBitLength = utf8.length * 8;
+    const hash = [];
+    const k = [];
+    let primeCounter = 0;
+    const isComposite = {};
+
+    for (let candidate = 2; primeCounter < 64; candidate++) {
+      if (!isComposite[candidate]) {
+        for (let i = 0; i < 313; i += candidate) isComposite[i] = candidate;
+        hash[primeCounter] = (mathPow(candidate, 0.5) * maxWord) | 0;
+        k[primeCounter++] = (mathPow(candidate, 1 / 3) * maxWord) | 0;
+      }
+    }
+
+    let padded = utf8 + '\x80';
+    while ((padded.length % 64) - 56) padded += '\x00';
+    for (let i = 0; i < padded.length; i++) {
+      const j = padded.charCodeAt(i);
+      if (j >> 8) return '';
+      words[i >> 2] |= j << (((3 - i) % 4) * 8);
+    }
+    words[words.length] = (asciiBitLength / maxWord) | 0;
+    words[words.length] = asciiBitLength;
+
+    for (let j = 0; j < words.length;) {
+      const w = words.slice(j, (j += 16));
+      const oldHash = hash.slice(0);
+      for (let i = 0; i < 64; i++) {
+        const w15 = w[i - 15];
+        const w2 = w[i - 2];
+        const a = hash[0];
+        const e = hash[4];
+        const temp1 =
+          hash[7] +
+          (rightRotate(e, 6) ^ rightRotate(e, 11) ^ rightRotate(e, 25)) +
+          ((e & hash[5]) ^ (~e & hash[6])) +
+          k[i] +
+          (w[i] =
+            i < 16
+              ? w[i]
+              : (w[i - 16] +
+                  (rightRotate(w15, 7) ^ rightRotate(w15, 18) ^ (w15 >>> 3)) +
+                  w[i - 7] +
+                  (rightRotate(w2, 17) ^ rightRotate(w2, 19) ^ (w2 >>> 10))) |
+                0);
+        const temp2 =
+          (rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22)) +
+          ((a & hash[1]) ^ (a & hash[2]) ^ (hash[1] & hash[2]));
+        hash.unshift((temp1 + temp2) | 0);
+        hash.pop();
+        hash[4] = (hash[4] + temp1) | 0;
+      }
+      for (let i = 0; i < 8; i++) hash[i] = (hash[i] + oldHash[i]) | 0;
+    }
+
+    for (let i = 0; i < 8; i++) {
+      for (let j = 3; j + 1; j--) {
+        const b = (hash[i] >> (j * 8)) & 255;
+        result += (b < 16 ? '0' : '') + b.toString(16);
+      }
+    }
+    return result;
+  }
+
+  const els = {
+    statusDot: document.getElementById('statusDot'),
+    connectionSubtitle: document.getElementById('connectionSubtitle'),
+    deviceBadge: document.getElementById('deviceBadge'),
+    batteryBadge: document.getElementById('batteryBadge'),
+    viewersBadge: document.getElementById('viewersBadge'),
+    disconnectBtn: document.getElementById('disconnectBtn'),
+    connectCard: document.getElementById('connectCard'),
+    connectForm: document.getElementById('connectForm'),
+    roomInput: document.getElementById('roomInput'),
+    pinInput: document.getElementById('pinInput'),
+    connectError: document.getElementById('connectError'),
+    connectBtn: document.getElementById('connectBtn'),
+    viewerStage: document.getElementById('viewerStage'),
+    videoFrame: document.getElementById('videoFrame'),
+    remoteVideo: document.getElementById('remoteVideo'),
+    liveChip: document.getElementById('liveChip'),
+    liveLabel: document.getElementById('liveLabel'),
+    lensChip: document.getElementById('lensChip'),
+    waitingBanner: document.getElementById('waitingBanner'),
+    waitingText: document.getElementById('waitingText'),
+    unmuteFloatingBtn: document.getElementById('unmuteFloatingBtn'),
+    speakerBtn: document.getElementById('speakerBtn'),
+    speakerIcon: document.getElementById('speakerIcon'),
+    speakerLabel: document.getElementById('speakerLabel'),
+    micBtn: document.getElementById('micBtn'),
+    micIcon: document.getElementById('micIcon'),
+    micLabel: document.getElementById('micLabel'),
+    switchCamBtn: document.getElementById('switchCamBtn'),
+    torchBtn: document.getElementById('torchBtn'),
+    torchLabel: document.getElementById('torchLabel'),
+    snapshotBtn: document.getElementById('snapshotBtn'),
+    fullscreenBtn: document.getElementById('fullscreenBtn'),
+    zoomSlider: document.getElementById('zoomSlider'),
+    zoomValue: document.getElementById('zoomValue'),
+  };
+
+  let ws = null;
+  let pc = null;
+  let dataChannel = null;
+  let currentRoomId = '';
+  let currentPin = '';
+  let lastIceServers = [];
+  let remoteDescSet = false;
+  let pendingIceCandidates = [];
+  let heartbeatTimer = null;
+  let userIntentDisconnect = false;
+  let cameraState = {
+    lens: 'back',
+    torchEnabled: false,
+    hasFlash: true,
+    zoomRatio: 1.0,
+    minZoom: 1.0,
+    maxZoom: 4.0,
+    micEnabled: true,
+  };
+  let zoomDebounceTimer = null;
+
+  function setStatus(state, subtitle) {
+    els.statusDot.className = 'brand-dot ' + state;
+    els.connectionSubtitle.textContent = subtitle;
+  }
+
+  function showError(message) {
+    els.connectError.textContent = message;
+    els.connectError.hidden = false;
+  }
+
+  function clearError() {
+    els.connectError.hidden = true;
+    els.connectError.textContent = '';
+  }
+
+  function updateSpeakerUI() {
+    const muted = els.remoteVideo.muted;
+    els.speakerIcon.textContent = muted ? '🔇' : '🔊';
+    els.speakerLabel.textContent = muted ? 'Speaker Off' : 'Speaker On';
+    els.speakerBtn.classList.toggle('active', !muted);
+    els.unmuteFloatingBtn.hidden = !muted || els.viewerStage.hidden;
+  }
+
+  function applyCameraStatus(status) {
+    cameraState = { ...cameraState, ...status };
+
+    const isBack = cameraState.lens !== 'front';
+    els.lensChip.textContent = isBack ? 'Back Camera' : 'Front Camera';
+
+    els.torchBtn.disabled = !cameraState.hasFlash;
+    els.torchBtn.classList.toggle('active', Boolean(cameraState.torchEnabled));
+    els.torchLabel.textContent = cameraState.torchEnabled ? 'Flash On' : 'Flash Off';
+
+    els.micIcon.textContent = cameraState.micEnabled ? '🎙️' : '🔇';
+    els.micLabel.textContent = cameraState.micEnabled ? 'Cam Mic On' : 'Cam Mic Muted';
+    els.micBtn.classList.toggle('active', Boolean(cameraState.micEnabled));
+
+    const minZ = Number(cameraState.minZoom || 1.0);
+    const maxZ = Math.max(minZ + 0.1, Number(cameraState.maxZoom || 4.0));
+    const curZ = Number(cameraState.zoomRatio || 1.0);
+    els.zoomSlider.min = minZ.toFixed(1);
+    els.zoomSlider.max = maxZ.toFixed(1);
+    els.zoomSlider.value = curZ.toFixed(1);
+    els.zoomValue.textContent = curZ.toFixed(1) + 'x';
+
+    if (typeof cameraState.batteryLevel === 'number' && cameraState.batteryLevel >= 0) {
+      els.batteryBadge.hidden = false;
+      els.batteryBadge.textContent =
+        (cameraState.isCharging ? '⚡ ' : '🔋 ') + cameraState.batteryLevel + '%';
+    }
+
+    if (typeof cameraState.viewerCount === 'number') {
+      els.viewersBadge.hidden = false;
+      els.viewersBadge.textContent = `${cameraState.viewerCount} watching`;
+    }
+  }
+
+  function sendControl(payload) {
+    if (dataChannel && dataChannel.readyState === 'open') {
+      dataChannel.send(JSON.stringify(payload));
+    } else if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'control', payload }));
+    }
+  }
+
+  function closePeerConnection() {
+    remoteDescSet = false;
+    pendingIceCandidates = [];
+    if (dataChannel) {
+      try { dataChannel.close(); } catch {}
+      dataChannel = null;
+    }
+    if (pc) {
+      try { pc.close(); } catch {}
+      pc = null;
+    }
+    if (els.remoteVideo.srcObject) {
+      els.remoteVideo.srcObject = null;
+    }
+  }
+
+  function disconnectAll(showConnectScreen = true) {
+    userIntentDisconnect = true;
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    closePeerConnection();
+    if (ws) {
+      try { ws.close(); } catch {}
+      ws = null;
+    }
+    if (showConnectScreen) {
+      els.viewerStage.hidden = true;
+      els.connectCard.hidden = false;
+      els.disconnectBtn.hidden = true;
+      els.deviceBadge.hidden = true;
+      els.batteryBadge.hidden = true;
+      els.viewersBadge.hidden = true;
+      els.connectBtn.disabled = false;
+      setStatus('', 'Remote WebRTC Monitor');
+    }
+  }
+
+  function createPeerConnection(iceServers) {
+    closePeerConnection();
+    pc = new RTCPeerConnection({ iceServers: iceServers || [] });
+
+    const remoteStream = new MediaStream();
+    els.remoteVideo.srcObject = remoteStream;
+
+    pc.ontrack = (event) => {
+      if (event.streams && event.streams[0]) {
+        els.remoteVideo.srcObject = event.streams[0];
+      } else {
+        remoteStream.addTrack(event.track);
+      }
+      els.waitingBanner.hidden = true;
+      els.liveChip.classList.add('is-live');
+      els.liveLabel.textContent = 'LIVE';
+      setStatus('live', `Streaming ${currentRoomId}`);
+      els.remoteVideo.play().catch(() => {});
+      updateSpeakerUI();
+    };
+
+    pc.ondatachannel = (event) => {
+      if (event.channel.label === 'controls') {
+        dataChannel = event.channel;
+        dataChannel.onopen = () => {
+          sendControl({ action: 'request_status' });
+        };
+        dataChannel.onmessage = (msgEvent) => {
+          try {
+            const msg = JSON.parse(msgEvent.data);
+            if (msg.action === 'status') {
+              applyCameraStatus(msg);
+            }
+          } catch {}
+        };
+      }
+    };
+
+    pc.onicecandidate = (event) => {
+      if (event.candidate && ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'signal',
+            payload: {
+              candidate: event.candidate.candidate,
+              sdpMid: event.candidate.sdpMid,
+              sdpMLineIndex: event.candidate.sdpMLineIndex,
+            },
+          })
+        );
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      const state = pc.iceConnectionState;
+      if (state === 'connected' || state === 'completed') {
+        els.waitingBanner.hidden = true;
+        els.liveChip.classList.add('is-live');
+        els.liveLabel.textContent = 'LIVE';
+        setStatus('live', `Live • ${currentRoomId}`);
+      } else if (state === 'disconnected' || state === 'checking') {
+        setStatus('connecting', 'Reconnecting stream...');
+      } else if (state === 'failed') {
+        els.waitingBanner.hidden = false;
+        els.waitingText.textContent = 'ICE connection failed (strict NAT may require TURN relay).';
+        els.liveChip.classList.remove('is-live');
+        els.liveLabel.textContent = 'FAILED';
+        setStatus('error', 'Connection failed');
+      }
+    };
+  }
+
+  async function handleSignal(payload) {
+    if (payload.sdpType === 'offer') {
+      if (!pc || pc.signalingState === 'closed' || remoteDescSet) {
+        createPeerConnection(lastIceServers);
+      }
+      await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: payload.sdp }));
+      remoteDescSet = true;
+      for (const cand of pendingIceCandidates) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch {}
+      }
+      pendingIceCandidates = [];
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      ws.send(
+        JSON.stringify({
+          type: 'signal',
+          payload: { sdpType: 'answer', sdp: answer.sdp },
+        })
+      );
+    } else if (payload.candidate) {
+      if (!pc) return;
+      const candObj = {
+        candidate: payload.candidate,
+        sdpMid: payload.sdpMid,
+        sdpMLineIndex: payload.sdpMLineIndex,
+      };
+      if (remoteDescSet) {
+        try { await pc.addIceCandidate(new RTCIceCandidate(candObj)); } catch {}
+      } else {
+        pendingIceCandidates.push(candObj);
+      }
+    }
+  }
+
+  function connectToRoom(roomId, pin) {
+    clearError();
+    disconnectAll(false);
+    userIntentDisconnect = false;
+    currentRoomId = roomId.trim();
+    currentPin = (pin || '').trim();
+    els.connectBtn.disabled = true;
+    setStatus('connecting', 'Connecting to signaling server...');
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${proto}//${location.host}/ws`);
+
+    ws.onopen = () => {
+      const pinHash = currentPin ? sha256Hex(`${currentRoomId}:${currentPin}`) : '';
+      ws.send(
+        JSON.stringify({
+          type: 'join_viewer',
+          roomId: currentRoomId,
+          pinHash,
+        })
+      );
+      heartbeatTimer = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        }
+      }, 20000);
+    };
+
+    ws.onmessage = async (event) => {
+      let msg;
+      try { msg = JSON.parse(event.data); } catch { return; }
+
+      switch (msg.type) {
+        case 'auth_required':
+          els.connectBtn.disabled = false;
+          setStatus('error', 'PIN required');
+          showError(`"${msg.deviceName || currentRoomId}" requires a PIN to watch.`);
+          els.pinInput.focus();
+          break;
+
+        case 'auth_failed':
+          els.connectBtn.disabled = false;
+          setStatus('error', 'PIN rejected');
+          showError(msg.message || 'Incorrect PIN.');
+          els.pinInput.select();
+          break;
+
+        case 'room_error':
+          els.connectBtn.disabled = false;
+          setStatus('error', 'Camera offline');
+          showError(msg.message || 'Camera is offline.');
+          break;
+
+        case 'joined':
+          lastIceServers = msg.iceServers || [];
+          els.connectCard.hidden = true;
+          els.viewerStage.hidden = false;
+          els.disconnectBtn.hidden = false;
+          els.deviceBadge.hidden = false;
+          els.deviceBadge.textContent = msg.deviceName || currentRoomId;
+          els.waitingBanner.hidden = false;
+          els.waitingText.textContent = 'Waiting for video & audio stream from camera...';
+          els.liveChip.classList.remove('is-live');
+          els.liveLabel.textContent = 'CONNECTING';
+          setStatus('connecting', 'Negotiating WebRTC...');
+          createPeerConnection(lastIceServers);
+          updateSpeakerUI();
+          break;
+
+        case 'signal':
+          await handleSignal(msg.payload);
+          break;
+
+        case 'control':
+          if (msg.payload && msg.payload.action === 'status') {
+            applyCameraStatus(msg.payload);
+          }
+          break;
+
+        case 'camera_offline':
+          closePeerConnection();
+          els.waitingBanner.hidden = false;
+          els.waitingText.textContent = 'Camera went offline. Waiting for it to reconnect...';
+          els.liveChip.classList.remove('is-live');
+          els.liveLabel.textContent = 'OFFLINE';
+          setStatus('error', 'Camera offline');
+          break;
+      }
+    };
+
+    ws.onclose = () => {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (!userIntentDisconnect && !els.viewerStage.hidden) {
+        setStatus('error', 'Signaling disconnected');
+        els.waitingBanner.hidden = false;
+        els.waitingText.textContent = 'Connection lost. Click Disconnect and try again.';
+      } else {
+        els.connectBtn.disabled = false;
+      }
+    };
+  }
+
+  // UI listeners
+  els.connectForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const roomId = els.roomInput.value.trim();
+    if (!roomId) return;
+    connectToRoom(roomId, els.pinInput.value);
+  });
+
+  els.disconnectBtn.addEventListener('click', () => disconnectAll(true));
+
+  function toggleSpeaker() {
+    els.remoteVideo.muted = !els.remoteVideo.muted;
+    if (!els.remoteVideo.muted) {
+      els.remoteVideo.play().catch(() => {});
+    }
+    updateSpeakerUI();
+  }
+
+  els.speakerBtn.addEventListener('click', toggleSpeaker);
+  els.unmuteFloatingBtn.addEventListener('click', () => {
+    els.remoteVideo.muted = false;
+    els.remoteVideo.play().catch(() => {});
+    updateSpeakerUI();
+  });
+
+  els.micBtn.addEventListener('click', () => {
+    sendControl({ action: 'set_mic', enabled: !cameraState.micEnabled });
+  });
+
+  els.switchCamBtn.addEventListener('click', () => {
+    sendControl({ action: 'switch_camera' });
+  });
+
+  els.torchBtn.addEventListener('click', () => {
+    sendControl({ action: 'toggle_torch', enabled: !cameraState.torchEnabled });
+  });
+
+  els.zoomSlider.addEventListener('input', () => {
+    const ratio = Number(els.zoomSlider.value);
+    els.zoomValue.textContent = ratio.toFixed(1) + 'x';
+    clearTimeout(zoomDebounceTimer);
+    zoomDebounceTimer = setTimeout(() => {
+      sendControl({ action: 'set_zoom', ratio });
+    }, 45);
+  });
+
+  els.snapshotBtn.addEventListener('click', () => {
+    const video = els.remoteVideo;
+    if (!video.videoWidth || !video.videoHeight) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext('2d').drawImage(video, 0, 0);
+    const link = document.createElement('a');
+    link.download = `pocketcam-${currentRoomId}-${Date.now()}.png`;
+    link.href = canvas.toDataURL('image/png');
+    link.click();
+  });
+
+  els.fullscreenBtn.addEventListener('click', () => {
+    if (!document.fullscreenElement) {
+      els.videoFrame.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  });
+
+  // Auto-fill Room ID from /watch/:roomId or ?room=...
+  const match = location.pathname.match(/^\/watch\/([a-zA-Z0-9_-]{3,48})$/);
+  const params = new URLSearchParams(location.search);
+  const urlRoom = match ? match[1] : params.get('room');
+  const urlPin = params.get('pin');
+  if (urlRoom) {
+    els.roomInput.value = urlRoom;
+    if (urlPin) {
+      els.pinInput.value = urlPin;
+      history.replaceState(null, '', `/watch/${urlRoom}`);
+    }
+    connectToRoom(urlRoom, urlPin || '');
+  }
+})();

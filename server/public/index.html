@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>PocketCam — Remote Live Viewer</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="statusDot"></span>
+        <div>
+          <h1 class="brand-title">PocketCam</h1>
+          <p class="brand-sub" id="connectionSubtitle">Remote WebRTC Monitor</p>
+        </div>
+      </div>
+      <div class="top-badges">
+        <span class="pill" id="deviceBadge" hidden>Camera</span>
+        <span class="pill" id="batteryBadge" hidden>--%</span>
+        <span class="pill" id="viewersBadge" hidden>1 watching</span>
+        <button class="btn-ghost btn-sm" id="disconnectBtn" hidden>Disconnect</button>
+      </div>
+    </header>
+
+    <!-- Connect / Room Card -->
+    <main class="main-area">
+      <section class="card connect-card" id="connectCard">
+        <div class="card-header">
+          <div class="icon-badge">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M23 7l-7 5 7 5V7z"></path>
+              <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
+            </svg>
+          </div>
+          <div>
+            <h2>Connect to Camera</h2>
+            <p class="muted">Enter the Room ID shown on your Android camera phone.</p>
+          </div>
+        </div>
+
+        <form id="connectForm" class="stack">
+          <label class="field">
+            <span>Room ID</span>
+            <input
+              id="roomInput"
+              type="text"
+              placeholder="e.g. cam-847291"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              required
+            />
+          </label>
+
+          <label class="field" id="pinField">
+            <span>Access PIN <small class="muted">(if enabled on camera)</small></span>
+            <input
+              id="pinInput"
+              type="password"
+              inputmode="numeric"
+              placeholder="Enter PIN"
+              autocomplete="off"
+            />
+          </label>
+
+          <div class="alert error" id="connectError" hidden></div>
+
+          <button type="submit" class="btn-primary" id="connectBtn">
+            Watch Live Stream
+          </button>
+        </form>
+      </section>
+
+      <!-- Live Stream Stage -->
+      <section class="viewer-stage" id="viewerStage" hidden>
+        <div class="video-frame" id="videoFrame">
+          <video id="remoteVideo" autoplay playsinline muted></video>
+
+          <div class="video-overlay-top">
+            <div class="live-chip" id="liveChip">
+              <span class="pulse"></span>
+              <span id="liveLabel">CONNECTING</span>
+            </div>
+            <div class="lens-chip" id="lensChip">Back Camera</div>
+          </div>
+
+          <div class="video-center-banner" id="waitingBanner">
+            <div class="spinner"></div>
+            <p id="waitingText">Establishing encrypted WebRTC video &amp; audio...</p>
+          </div>
+
+          <button class="unmute-floating" id="unmuteFloatingBtn" hidden>
+            Tap to Enable Speaker Audio
+          </button>
+        </div>
+
+        <!-- Remote Control Bar -->
+        <div class="controls-dock">
+          <div class="controls-row">
+            <button class="ctrl-btn" id="speakerBtn" title="Mute/Unmute Speaker">
+              <span class="ctrl-icon" id="speakerIcon">🔇</span>
+              <span class="ctrl-label" id="speakerLabel">Speaker Off</span>
+            </button>
+
+            <button class="ctrl-btn" id="micBtn" title="Toggle Camera Microphone">
+              <span class="ctrl-icon" id="micIcon">🎙️</span>
+              <span class="ctrl-label" id="micLabel">Cam Mic On</span>
+            </button>
+
+            <button class="ctrl-btn" id="switchCamBtn" title="Switch Front / Back Camera">
+              <span class="ctrl-icon">🔄</span>
+              <span class="ctrl-label">Flip Lens</span>
+            </button>
+
+            <button class="ctrl-btn" id="torchBtn" title="Toggle Flashlight">
+              <span class="ctrl-icon">🔦</span>
+              <span class="ctrl-label" id="torchLabel">Flash Off</span>
+            </button>
+
+            <button class="ctrl-btn" id="snapshotBtn" title="Save Snapshot">
+              <span class="ctrl-icon">📸</span>
+              <span class="ctrl-label">Snapshot</span>
+            </button>
+
+            <button class="ctrl-btn" id="fullscreenBtn" title="Toggle Fullscreen">
+              <span class="ctrl-icon">⛶</span>
+              <span class="ctrl-label">Fullscreen</span>
+            </button>
+          </div>
+
+          <div class="zoom-row">
+            <span class="zoom-caption">Zoom</span>
+            <input
+              id="zoomSlider"
+              type="range"
+              min="1"
+              max="4"
+              step="0.1"
+              value="1"
+            />
+            <span class="zoom-value" id="zoomValue">1.0x</span>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/viewer.js"></script>
+</body>
+</html>

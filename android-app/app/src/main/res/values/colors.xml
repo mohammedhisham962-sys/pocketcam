@@ -1,0 +1,12 @@
+<resources>
+    <color name="bg_dark">#0B0F17</color>
+    <color name="surface_dark">#131A26</color>
+    <color name="surface_elevated">#1B2434</color>
+    <color name="stroke_subtle">#263248</color>
+    <color name="text_primary">#F3F6FC</color>
+    <color name="text_secondary">#93A1B8</color>
+    <color name="accent_blue">#3B82F6</color>
+    <color name="status_live">#22C55E</color>
+    <color name="status_warn">#F59E0B</color>
+    <color name="status_danger">#EF4444</color>
+</resources>
