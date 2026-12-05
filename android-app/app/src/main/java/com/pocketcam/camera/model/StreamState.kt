@@ -31,6 +31,7 @@ data class StreamState(
     val minZoom: Float = 1.0f,
     val maxZoom: Float = 4.0f,
     val micEnabled: Boolean = true,
+    val remoteControlEnabled: Boolean = false,
     val viewerCount: Int = 0,
     val batteryLevel: Int = -1,
     val isCharging: Boolean = false,

@@ -27,12 +27,14 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.pocketcam.camera.databinding.ActivityMainBinding
 import com.pocketcam.camera.model.CameraLens
 import com.pocketcam.camera.model.ConnectionStatus
 import com.pocketcam.camera.model.StreamSource
 import com.pocketcam.camera.model.StreamState
 import com.pocketcam.camera.service.CameraStreamService
+import com.pocketcam.camera.service.RemoteControlAccessibilityService
 import com.pocketcam.camera.util.Prefs
 import com.pocketcam.camera.util.QrGenerator
 import kotlinx.coroutines.Job
@@ -152,6 +154,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshBatteryBanner()
+        refreshRemoteTouchBanner()
+        streamService?.refreshRemoteControlStatus()
     }
 
     override fun onStop() {
@@ -233,6 +237,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnMic.setOnClickListener { streamService?.toggleMic() }
         binding.btnBlackout.setOnClickListener { enterBlackoutMode() }
         binding.btnBatteryUnrestricted.setOnClickListener { requestBatteryExemption() }
+        binding.btnRemoteTouchSetup.setOnClickListener { showRemoteTouchSetupDialog() }
 
         binding.btnCopyLink.setOnClickListener {
             val url = currentShareableViewerUrl(streamService?.state?.value) ?: return@setOnClickListener
@@ -554,6 +559,44 @@ class MainActivity : AppCompatActivity() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val unrestricted = pm.isIgnoringBatteryOptimizations(packageName)
         binding.btnBatteryUnrestricted.visibility = if (unrestricted) View.GONE else View.VISIBLE
+    }
+
+    private fun refreshRemoteTouchBanner() {
+        val enabled = RemoteControlAccessibilityService.isServiceActive()
+        if (enabled) {
+            binding.btnRemoteTouchSetup.text = "Remote Touch Control Active ✓"
+            binding.btnRemoteTouchSetup.setTextColor(ContextCompat.getColor(this, R.color.status_live))
+            binding.btnRemoteTouchSetup.strokeColor = ContextCompat.getColorStateList(this, R.color.status_live)
+        } else {
+            binding.btnRemoteTouchSetup.text = "Enable Remote Touch Control (Tap & Type from Laptop)"
+            binding.btnRemoteTouchSetup.setTextColor(0xFF93C5FD.toInt())
+            binding.btnRemoteTouchSetup.strokeColor = ContextCompat.getColorStateList(this, R.color.stroke_subtle)
+        }
+    }
+
+    private fun showRemoteTouchSetupDialog() {
+        if (RemoteControlAccessibilityService.isServiceActive()) {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("Enable Remote Touch Control")
+            .setMessage(
+                "To tap, swipe, and type from your laptop during Screen Share:\n\n" +
+                    "1. On Android 13/14+, first open App Info → tap the 3 dots (⋮) top-right → tap \"Allow restricted settings\".\n\n" +
+                    "2. Then open Accessibility → tap \"PocketCam Remote Touch\" → turn it ON."
+            )
+            .setPositiveButton("Open Accessibility") { _, _ ->
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            .setNeutralButton("1. Open App Info") { _, _ ->
+                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                startActivity(intent)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun requestBatteryExemption() {

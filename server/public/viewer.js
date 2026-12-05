@@ -108,8 +108,16 @@
     rotateLabel: document.getElementById('rotateLabel'),
     snapshotBtn: document.getElementById('snapshotBtn'),
     fullscreenBtn: document.getElementById('fullscreenBtn'),
+    zoomRow: document.getElementById('zoomRow'),
     zoomSlider: document.getElementById('zoomSlider'),
     zoomValue: document.getElementById('zoomValue'),
+    touchRipple: document.getElementById('touchRipple'),
+    remoteTouchDock: document.getElementById('remoteTouchDock'),
+    remoteTouchHint: document.getElementById('remoteTouchHint'),
+    remoteTouchToggleBtn: document.getElementById('remoteTouchToggleBtn'),
+    remoteTextForm: document.getElementById('remoteTextForm'),
+    remoteTextInput: document.getElementById('remoteTextInput'),
+    remoteTextSendBtn: document.getElementById('remoteTextSendBtn'),
   };
 
   let ws = null;
@@ -123,7 +131,11 @@
   let heartbeatTimer = null;
   let userIntentDisconnect = false;
   let videoRotation = 0;
+  let remoteTouchActive = true;
+  let pointerStart = null;
+  let lastWheelSentAt = 0;
   let cameraState = {
+    source: 'camera',
     lens: 'back',
     torchEnabled: false,
     hasFlash: true,
@@ -131,6 +143,7 @@
     minZoom: 1.0,
     maxZoom: 4.0,
     micEnabled: true,
+    remoteControlEnabled: false,
   };
   let zoomDebounceTimer = null;
 
@@ -189,10 +202,21 @@
     els.lensChip.textContent = isScreen ? 'Screen Share' : isBack ? 'Back Camera' : 'Front Camera';
 
     els.switchCamBtn.disabled = isScreen;
+    els.zoomRow.hidden = isScreen;
     els.zoomSlider.disabled = isScreen;
     els.torchBtn.disabled = isScreen || !cameraState.hasFlash;
     els.torchBtn.classList.toggle('active', !isScreen && Boolean(cameraState.torchEnabled));
     els.torchLabel.textContent = !isScreen && cameraState.torchEnabled ? 'Flash On' : 'Flash Off';
+
+    els.remoteTouchDock.hidden = !isScreen;
+    const rcReady = Boolean(cameraState.remoteControlEnabled);
+    els.remoteTouchHint.hidden = !isScreen || rcReady;
+    els.remoteTextInput.disabled = !rcReady;
+    els.remoteTextSendBtn.disabled = !rcReady;
+    document.querySelectorAll('[data-nav]').forEach((btn) => {
+      btn.disabled = !rcReady;
+    });
+    updateTouchOverlayUI();
 
     els.micIcon.textContent = cameraState.micEnabled ? '🎙️' : '🔇';
     els.micLabel.textContent = cameraState.micEnabled ? 'Cam Mic On' : 'Cam Mic Muted';
@@ -254,6 +278,11 @@
       ws = null;
     }
     if (showConnectScreen) {
+      cameraState.source = 'camera';
+      cameraState.remoteControlEnabled = false;
+      els.remoteTouchDock.hidden = true;
+      els.zoomRow.hidden = false;
+      els.videoFrame.classList.remove('touch-active');
       els.viewerStage.hidden = true;
       els.connectCard.hidden = false;
       els.disconnectBtn.hidden = true;
@@ -596,6 +625,168 @@
     } else {
       document.exitFullscreen?.().catch(() => {});
     }
+  });
+
+  function isRemoteTouchInteractive() {
+    return (
+      cameraState.source === 'screen' &&
+      Boolean(cameraState.remoteControlEnabled) &&
+      remoteTouchActive
+    );
+  }
+
+  function updateTouchOverlayUI() {
+    const canTouch = isRemoteTouchInteractive();
+    els.videoFrame.classList.toggle('touch-active', canTouch);
+    els.remoteTouchToggleBtn.classList.toggle('active', remoteTouchActive);
+    els.remoteTouchToggleBtn.textContent = remoteTouchActive
+      ? 'Touch Control: ON'
+      : 'Touch Control: OFF';
+  }
+
+  function mapClientPointToNormalized(clientX, clientY) {
+    const video = els.remoteVideo;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!vw || !vh) return null;
+
+    const rect = video.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+
+    const rot = ((videoRotation % 360) + 360) % 360;
+    const swap = rot === 90 || rot === 270;
+    const effW = swap ? vh : vw;
+    const effH = swap ? vw : vh;
+
+    const containerAspect = rect.width / rect.height;
+    const videoAspect = effW / effH;
+
+    let renderedW = rect.width;
+    let renderedH = rect.height;
+    let offsetX = rect.left;
+    let offsetY = rect.top;
+
+    if (videoAspect < containerAspect) {
+      renderedH = rect.height;
+      renderedW = rect.height * videoAspect;
+      offsetX = rect.left + (rect.width - renderedW) / 2;
+    } else {
+      renderedW = rect.width;
+      renderedH = rect.width / videoAspect;
+      offsetY = rect.top + (rect.height - renderedH) / 2;
+    }
+
+    const rx = (clientX - offsetX) / renderedW;
+    const ry = (clientY - offsetY) / renderedH;
+    if (rx < 0 || rx > 1 || ry < 0 || ry > 1) return null;
+
+    if (rot === 90) return { nx: ry, ny: 1 - rx };
+    if (rot === 180) return { nx: 1 - rx, ny: 1 - ry };
+    if (rot === 270) return { nx: 1 - ry, ny: rx };
+    return { nx: rx, ny: ry };
+  }
+
+  function showTapRipple(clientX, clientY) {
+    const frameRect = els.videoFrame.getBoundingClientRect();
+    els.touchRipple.style.left = `${clientX - frameRect.left}px`;
+    els.touchRipple.style.top = `${clientY - frameRect.top}px`;
+    els.touchRipple.hidden = false;
+    els.touchRipple.style.animation = 'none';
+    void els.touchRipple.offsetWidth;
+    els.touchRipple.style.animation = '';
+    setTimeout(() => {
+      els.touchRipple.hidden = true;
+    }, 380);
+  }
+
+  els.videoFrame.addEventListener('pointerdown', (e) => {
+    if (!isRemoteTouchInteractive()) return;
+    if (e.target.closest('button')) return;
+    if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+    const mapped = mapClientPointToNormalized(e.clientX, e.clientY);
+    if (!mapped) return;
+    pointerStart = {
+      clientX: e.clientX,
+      clientY: e.clientY,
+      nx: mapped.nx,
+      ny: mapped.ny,
+      ts: Date.now(),
+    };
+  });
+
+  els.videoFrame.addEventListener('pointerup', (e) => {
+    if (!pointerStart || !isRemoteTouchInteractive()) {
+      pointerStart = null;
+      return;
+    }
+    const start = pointerStart;
+    pointerStart = null;
+
+    const distPx = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
+    if (distPx < 12) {
+      showTapRipple(start.clientX, start.clientY);
+      sendControl({ action: 'touch_tap', nx: start.nx, ny: start.ny });
+    } else {
+      const endMapped = mapClientPointToNormalized(e.clientX, e.clientY);
+      if (!endMapped) return;
+      const durationMs = Math.max(120, Math.min(900, Date.now() - start.ts));
+      sendControl({
+        action: 'touch_swipe',
+        x1: start.nx,
+        y1: start.ny,
+        x2: endMapped.nx,
+        y2: endMapped.ny,
+        durationMs,
+      });
+    }
+  });
+
+  els.videoFrame.addEventListener('pointercancel', () => {
+    pointerStart = null;
+  });
+
+  els.videoFrame.addEventListener(
+    'wheel',
+    (e) => {
+      if (!isRemoteTouchInteractive()) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelSentAt < 180) return;
+      lastWheelSentAt = now;
+
+      const mapped = mapClientPointToNormalized(e.clientX, e.clientY) || { nx: 0.5, ny: 0.5 };
+      const delta = e.deltaY > 0 ? -0.18 : 0.18;
+      const y1 = Math.max(0.08, Math.min(0.92, mapped.ny - delta / 2));
+      const y2 = Math.max(0.08, Math.min(0.92, mapped.ny + delta / 2));
+      sendControl({
+        action: 'touch_swipe',
+        x1: mapped.nx,
+        y1,
+        x2: mapped.nx,
+        y2,
+        durationMs: 180,
+      });
+    },
+    { passive: false }
+  );
+
+  els.remoteTouchToggleBtn.addEventListener('click', () => {
+    remoteTouchActive = !remoteTouchActive;
+    updateTouchOverlayUI();
+  });
+
+  document.querySelectorAll('[data-nav]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      sendControl({ action: 'nav_action', button: btn.getAttribute('data-nav') });
+    });
+  });
+
+  els.remoteTextForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = els.remoteTextInput.value;
+    if (!text) return;
+    sendControl({ action: 'input_text', text });
+    els.remoteTextInput.value = '';
   });
 
   // Auto-fill Room ID from /watch/:roomId or ?room=...

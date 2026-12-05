@@ -91,6 +91,8 @@
             <p id="waitingText">Establishing encrypted WebRTC video &amp; audio...</p>
           </div>
 
+          <div class="touch-ripple" id="touchRipple" hidden></div>
+
           <button class="unmute-floating" id="unmuteFloatingBtn" hidden>
             Tap to Enable Speaker Audio
           </button>
@@ -135,7 +137,7 @@
             </button>
           </div>
 
-          <div class="zoom-row">
+          <div class="zoom-row" id="zoomRow">
             <span class="zoom-caption">Zoom</span>
             <input
               id="zoomSlider"
@@ -146,6 +148,30 @@
               value="1"
             />
             <span class="zoom-value" id="zoomValue">1.0x</span>
+          </div>
+
+          <div class="remote-touch-dock" id="remoteTouchDock" hidden>
+            <div class="remote-hint" id="remoteTouchHint" hidden>
+              Remote Touch is off on the phone. Open PocketCam on your phone and tap <strong>Enable Remote Touch Control</strong>.
+            </div>
+            <div class="remote-nav-row">
+              <button class="nav-btn active" id="remoteTouchToggleBtn" type="button">
+                Touch Control: ON
+              </button>
+              <button class="nav-btn" type="button" data-nav="back">◀ Back</button>
+              <button class="nav-btn" type="button" data-nav="home">● Home</button>
+              <button class="nav-btn" type="button" data-nav="recents">▢ Recents</button>
+              <button class="nav-btn" type="button" data-nav="notifications">🔔 Shade</button>
+            </div>
+            <form class="remote-text-form" id="remoteTextForm">
+              <input
+                id="remoteTextInput"
+                type="text"
+                placeholder="Type message or phone number into focused field on phone..."
+                autocomplete="off"
+              />
+              <button type="submit" class="btn-send" id="remoteTextSendBtn">Send Text</button>
+            </form>
           </div>
         </div>
       </section>

@@ -278,6 +278,18 @@
                 app:cornerRadius="10dp"
                 app:strokeColor="#F59E0B" />
 
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnRemoteTouchSetup"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="Enable Remote Touch Control (Tap &amp; Type from Laptop)"
+                android:textColor="#93C5FD"
+                android:textSize="12sp"
+                app:cornerRadius="10dp"
+                app:strokeColor="@color/stroke_subtle" />
+
             <!-- Viewer Link & QR Code Card -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardShare"

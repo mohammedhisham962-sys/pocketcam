@@ -148,9 +148,11 @@ class CameraStreamService : LifecycleService() {
         val current = _state.value
         if (source == StreamSource.SCREEN) {
             if (projectionData == null) return
+            RemoteControlAccessibilityService.remoteControlAllowed = true
             startForegroundInternal("Sharing Screen • ${current.roomId}", StreamSource.SCREEN)
             manager.switchToScreen(projectionData)
         } else {
+            RemoteControlAccessibilityService.remoteControlAllowed = false
             startForegroundInternal("Live • ${current.roomId}", StreamSource.CAMERA)
             manager.switchToCamera()
         }
@@ -203,10 +205,12 @@ class CameraStreamService : LifecycleService() {
                 roomId = roomId,
                 viewerUrl = viewerUrl,
                 pinEnabled = pinEnabled,
+                remoteControlEnabled = RemoteControlAccessibilityService.isServiceActive(),
                 viewerCount = 0,
                 errorMessage = null
             )
         }
+        RemoteControlAccessibilityService.remoteControlAllowed = (initialSource == StreamSource.SCREEN)
 
         val startMsg = if (initialSource == StreamSource.SCREEN) {
             "Starting screen share ($roomId)..."
@@ -362,11 +366,48 @@ class CameraStreamService : LifecycleService() {
             }
             "set_mic" -> webRtcManager?.setMicEnabled(command.optBoolean("enabled", true))
             "request_status" -> sendStatusToViewer(viewerId)
+            "touch_tap" -> {
+                if (_state.value.source == StreamSource.SCREEN) {
+                    val nx = command.optDouble("nx", -1.0).toFloat()
+                    val ny = command.optDouble("ny", -1.0).toFloat()
+                    if (nx in 0f..1f && ny in 0f..1f) {
+                        RemoteControlAccessibilityService.getInstance()?.performTap(nx, ny)
+                    }
+                }
+            }
+            "touch_swipe" -> {
+                if (_state.value.source == StreamSource.SCREEN) {
+                    val x1 = command.optDouble("x1", -1.0).toFloat()
+                    val y1 = command.optDouble("y1", -1.0).toFloat()
+                    val x2 = command.optDouble("x2", -1.0).toFloat()
+                    val y2 = command.optDouble("y2", -1.0).toFloat()
+                    val durationMs = command.optLong("durationMs", 260L)
+                    if (x1 in 0f..1f && y1 in 0f..1f && x2 in 0f..1f && y2 in 0f..1f) {
+                        RemoteControlAccessibilityService.getInstance()
+                            ?.performSwipe(x1, y1, x2, y2, durationMs)
+                    }
+                }
+            }
+            "nav_action" -> {
+                if (_state.value.source == StreamSource.SCREEN) {
+                    val btn = command.optString("button")
+                    RemoteControlAccessibilityService.getInstance()?.performSystemButton(btn)
+                }
+            }
+            "input_text" -> {
+                if (_state.value.source == StreamSource.SCREEN) {
+                    val text = command.optString("text", "")
+                    if (text.isNotEmpty()) {
+                        RemoteControlAccessibilityService.getInstance()?.inputText(text)
+                    }
+                }
+            }
         }
     }
 
     private fun buildStatusJson(): JSONObject {
         val st = _state.value
+        val remoteActive = RemoteControlAccessibilityService.isServiceActive()
         return JSONObject()
             .put("action", "status")
             .put("source", if (st.source == StreamSource.SCREEN) "screen" else "camera")
@@ -377,10 +418,19 @@ class CameraStreamService : LifecycleService() {
             .put("minZoom", st.minZoom.toDouble())
             .put("maxZoom", st.maxZoom.toDouble())
             .put("micEnabled", st.micEnabled)
+            .put("remoteControlEnabled", remoteActive)
             .put("batteryLevel", st.batteryLevel)
             .put("isCharging", st.isCharging)
             .put("viewerCount", st.viewerCount)
             .put("streaming", st.status == ConnectionStatus.LIVE)
+    }
+
+    fun refreshRemoteControlStatus() {
+        val active = RemoteControlAccessibilityService.isServiceActive()
+        _state.update { it.copy(remoteControlEnabled = active) }
+        if (_state.value.status == ConnectionStatus.LIVE) {
+            broadcastStatusUpdate()
+        }
     }
 
     private fun sendStatusToViewer(viewerId: String) {
@@ -435,6 +485,7 @@ class CameraStreamService : LifecycleService() {
     }
 
     private fun teardownSessionOnly() {
+        RemoteControlAccessibilityService.remoteControlAllowed = false
         signalingClient?.close()
         signalingClient = null
         webRtcManager?.stopAndRelease()
