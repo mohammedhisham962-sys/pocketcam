@@ -33,6 +33,7 @@ import com.pocketcam.camera.model.StreamSource
 import com.pocketcam.camera.model.StreamState
 import com.pocketcam.camera.service.CameraStreamService
 import com.pocketcam.camera.service.RemoteTouchBridge
+import com.pocketcam.camera.signaling.AuthClient
 import com.pocketcam.camera.util.Prefs
 import com.pocketcam.camera.util.QrGenerator
 import kotlinx.coroutines.Job
@@ -55,6 +56,7 @@ class MainActivity : AppCompatActivity() {
     private var selectedSource: StreamSource = StreamSource.CAMERA
     private var pendingActionSource: StreamSource = StreamSource.CAMERA
     private var pendingSwitchWhileLive = false
+    private var autoStartAttempted = false
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -124,6 +126,7 @@ class MainActivity : AppCompatActivity() {
             bound = true
             observeServiceState(svc)
             ensureRendererAttached(svc)
+            maybeAutoStartCamera()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -179,15 +182,31 @@ class MainActivity : AppCompatActivity() {
         binding.etServerUrl.setText(Prefs.getServerUrl(this))
         binding.etRoomId.setText(Prefs.getOrCreateRoomId(this))
         binding.etPin.setText(Prefs.getOrCreatePin(this))
+        binding.etDeviceName.setText(Prefs.getDeviceLabel(this))
+        binding.switchAutoStart.isChecked = Prefs.isAutoStartEnabled(this)
 
         val pinEnabled = Prefs.isPinEnabled(this)
         binding.switchPinEnabled.isChecked = pinEnabled
         binding.tilPin.visibility = if (pinEnabled) View.VISIBLE else View.GONE
 
         binding.switchIncludePinInQr.isChecked = Prefs.isIncludePinInQr(this)
+        refreshAccountUI()
     }
 
     private fun setupListeners() {
+        binding.btnAuthSignIn.setOnClickListener { performAccountAuth(register = false) }
+        binding.btnAuthRegister.setOnClickListener { performAccountAuth(register = true) }
+        binding.btnSignOut.setOnClickListener {
+            if (isStreamActive()) {
+                streamService?.stopStreaming()
+            }
+            Prefs.clearAuthSession(this)
+            refreshAccountUI()
+            Toast.makeText(this, "Signed out", Toast.LENGTH_SHORT).show()
+        }
+        binding.switchAutoStart.setOnCheckedChangeListener { _, isChecked ->
+            Prefs.setAutoStartEnabled(this, isChecked)
+        }
         binding.btnSourceCamera.setOnClickListener {
             selectedSource = StreamSource.CAMERA
             updateSourceButtonsUI()
@@ -383,6 +402,9 @@ class MainActivity : AppCompatActivity() {
         val roomId = binding.etRoomId.text?.toString()?.trim().orEmpty()
         val pinEnabled = binding.switchPinEnabled.isChecked
         val pin = binding.etPin.text?.toString()?.trim().orEmpty()
+        val deviceName = binding.etDeviceName.text?.toString()?.trim()
+            ?.takeIf { it.isNotBlank() } ?: Prefs.getDeviceLabel(this)
+        Prefs.setDeviceLabel(this, deviceName)
 
         val serviceIntent = Intent(this, CameraStreamService::class.java).apply {
             action = CameraStreamService.ACTION_START
@@ -390,6 +412,9 @@ class MainActivity : AppCompatActivity() {
             putExtra(CameraStreamService.EXTRA_ROOM_ID, roomId)
             putExtra(CameraStreamService.EXTRA_PIN, pin)
             putExtra(CameraStreamService.EXTRA_PIN_ENABLED, pinEnabled)
+            putExtra(CameraStreamService.EXTRA_AUTH_TOKEN, Prefs.getAuthToken(this@MainActivity))
+            putExtra(CameraStreamService.EXTRA_DEVICE_ID, Prefs.getOrCreateDeviceId(this@MainActivity))
+            putExtra(CameraStreamService.EXTRA_DEVICE_NAME, deviceName)
             putExtra(
                 CameraStreamService.EXTRA_SOURCE,
                 if (source == StreamSource.SCREEN) "screen" else "camera"
@@ -499,10 +524,15 @@ class MainActivity : AppCompatActivity() {
         binding.btnRegenerateRoom.isEnabled = !isActive
         binding.switchPinEnabled.isEnabled = !isActive
         binding.etPin.isEnabled = !isActive
+        binding.etDeviceName.isEnabled = !isActive
+        binding.btnSignOut.isEnabled = !isActive
 
         if (!state.errorMessage.isNullOrBlank()) {
             binding.tvErrorBanner.text = state.errorMessage
             binding.tvErrorBanner.visibility = View.VISIBLE
+            if (state.errorMessage.contains("session expired", ignoreCase = true)) {
+                refreshAccountUI()
+            }
         } else {
             binding.tvErrorBanner.visibility = View.GONE
         }
@@ -586,5 +616,69 @@ class MainActivity : AppCompatActivity() {
 
     private fun requestBatteryExemption() {
         RemoteTouchBridge.openBatterySettings(this)
+    }
+
+    private fun refreshAccountUI() {
+        val token = Prefs.getAuthToken(this)
+        val username = Prefs.getAuthUsername(this)
+        val loggedIn = token.isNotBlank() && username.isNotBlank()
+        binding.accountLoggedOutBox.visibility = if (loggedIn) View.GONE else View.VISIBLE
+        binding.accountLoggedInBox.visibility = if (loggedIn) View.VISIBLE else View.GONE
+        if (loggedIn) {
+            binding.tvSignedInUser.text = "Signed in as $username"
+        }
+    }
+
+    private fun performAccountAuth(register: Boolean) {
+        val rawServer = binding.etServerUrl.text?.toString()?.trim().orEmpty()
+        val username = binding.etAuthUsername.text?.toString()?.trim().orEmpty()
+        val password = binding.etAuthPassword.text?.toString().orEmpty()
+
+        if (rawServer.isBlank()) {
+            Toast.makeText(this, "Enter Signaling Server URL first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (username.length < 3 || password.length < 4) {
+            Toast.makeText(
+                this,
+                "Username (3+ chars) and Password (4+ chars) required.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        Prefs.setServerUrl(this, rawServer)
+        binding.btnAuthSignIn.isEnabled = false
+        binding.btnAuthRegister.isEnabled = false
+
+        AuthClient.authenticate(rawServer, username, password, register) { token, cleanUser, err ->
+            binding.btnAuthSignIn.isEnabled = true
+            binding.btnAuthRegister.isEnabled = true
+            if (err != null || token.isNullOrBlank() || cleanUser.isNullOrBlank()) {
+                Toast.makeText(this, err ?: "Authentication failed", Toast.LENGTH_LONG).show()
+                return@authenticate
+            }
+            Prefs.saveAuthSession(this, token, cleanUser)
+            binding.etAuthPassword.setText("")
+            refreshAccountUI()
+            Toast.makeText(
+                this,
+                "Signed in as $cleanUser. Start streaming to link this phone permanently!",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun maybeAutoStartCamera() {
+        if (autoStartAttempted) return
+        autoStartAttempted = true
+        if (Prefs.getAuthToken(this).isBlank() || !Prefs.isAutoStartEnabled(this)) return
+        if (isStreamActive()) return
+        if (!hasPermission(Manifest.permission.CAMERA) || !hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            return
+        }
+        if (validateConfigInputs()) {
+            startStreamService(StreamSource.CAMERA, null)
+        }
     }
 }

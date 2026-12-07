@@ -4,17 +4,24 @@ const http = require('http');
 const path = require('path');
 const express = require('express');
 const { WebSocketServer, WebSocket } = require('ws');
+const { createStore } = require('./db');
 
 loadDotEnvIfPresent(path.join(__dirname, '.env'));
 
 const PORT = Number(process.env.PORT || 3000);
 const ROOM_ID_REGEX = /^[a-zA-Z0-9_-]{3,48}$/;
+const DEVICE_ID_REGEX = /^[a-zA-Z0-9_-]{6,64}$/;
 const MAX_PIN_ATTEMPTS = 5;
 const PIN_WINDOW_MS = 60_000;
 const HEARTBEAT_INTERVAL_MS = 25_000;
+const TOKEN_MAX_AGE_MS = 365 * 24 * 60 * 60 * 1000;
+
+const store = createStore();
+let storageMode = 'json';
 
 const app = express();
 app.disable('x-powered-by');
+app.use(express.json({ limit: '64kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 function loadDotEnvIfPresent(envPath) {
@@ -79,9 +86,194 @@ function buildIceServers() {
   return iceServers;
 }
 
+function hashesEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function signAuthToken(user) {
+  const payloadObj = {
+    uid: user.id,
+    usr: user.username,
+    iat: Date.now(),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', store.getAuthSecret())
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+async function verifyAuthToken(token) {
+  if (typeof token !== 'string' || !token.includes('.')) return null;
+  const parts = token.trim().split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', store.getAuthSecret())
+    .update(payloadB64)
+    .digest('base64url');
+  if (!hashesEqual(sig, expectedSig)) return null;
+
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!payload || typeof payload.uid !== 'string') return null;
+  if (typeof payload.iat !== 'number' || Date.now() - payload.iat > TOKEN_MAX_AGE_MS) {
+    return null;
+  }
+  const user = await store.getUserById(payload.uid);
+  return user;
+}
+
+async function requireAuth(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const user = await verifyAuthToken(token);
+  if (!user) {
+    res.status(401).json({ error: 'Unauthorized. Please sign in.' });
+    return;
+  }
+  req.user = user;
+  next();
+}
+
+/**
+ * rooms: Map<string, {
+ *   roomId: string,
+ *   cameraWs: WebSocket,
+ *   cameraSecret: string,
+ *   pinHash: string,
+ *   deviceName: string,
+ *   ownerUserId: string | null,
+ *   deviceId: string | null,
+ *   latestStatus: object | null,
+ *   viewers: Map<string, WebSocket>
+ * }>
+ */
+const rooms = new Map();
+
+/**
+ * dashboardSockets: Map<string, Set<WebSocket>> keyed by ownerUserId
+ */
+const dashboardSockets = new Map();
+
+/**
+ * failedAuthAttempts: Map<string, { count: number, resetAt: number }>
+ */
+const failedAuthAttempts = new Map();
+
+async function getMergedDevicesForUser(userId) {
+  const saved = await store.listDevicesForUser(userId);
+  return saved.map((dev) => {
+    const activeRoom = rooms.get(dev.roomId);
+    const online =
+      Boolean(activeRoom) &&
+      activeRoom.ownerUserId === userId &&
+      activeRoom.cameraWs.readyState === WebSocket.OPEN;
+    const st = online ? activeRoom.latestStatus || {} : {};
+    return {
+      deviceId: dev.deviceId,
+      roomId: dev.roomId,
+      deviceName: online ? activeRoom.deviceName : dev.deviceName,
+      online,
+      source: st.source || 'camera',
+      lens: st.lens || 'back',
+      torchEnabled: Boolean(st.torchEnabled),
+      hasFlash: Boolean(st.hasFlash),
+      micEnabled: st.micEnabled !== false,
+      batteryLevel: typeof st.batteryLevel === 'number' ? st.batteryLevel : -1,
+      isCharging: Boolean(st.isCharging),
+      viewerCount: online ? activeRoom.viewers.size : 0,
+      lastSeenAt: online ? Date.now() : dev.lastSeenAt,
+    };
+  });
+}
+
+async function notifyUserDashboards(userId) {
+  if (!userId) return;
+  const subs = dashboardSockets.get(userId);
+  if (!subs || subs.size === 0) return;
+  const devices = await getMergedDevicesForUser(userId);
+  for (const ws of subs) {
+    safeSend(ws, { type: 'devices_snapshot', devices });
+  }
+}
+
+app.post('/api/auth/register', async (req, res) => {
+  try {
+    const { username, password } = req.body || {};
+    const user = await store.createUser(username, password);
+    const token = signAuthToken(user);
+    res.status(201).json({ token, user: { id: user.id, username: user.username } });
+  } catch (err) {
+    const status = err.code === 'USER_EXISTS' ? 409 : 400;
+    res.status(status).json({ error: err.message || 'Registration failed.' });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { username, password } = req.body || {};
+    const user = await store.authenticateUser(username, password);
+    if (!user) {
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+    const token = signAuthToken(user);
+    res.json({ token, user: { id: user.id, username: user.username } });
+  } catch (err) {
+    res.status(500).json({ error: 'Login failed.' });
+  }
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  res.json({ user: { id: req.user.id, username: req.user.username } });
+});
+
+app.get('/api/devices', requireAuth, async (req, res) => {
+  try {
+    const devices = await getMergedDevicesForUser(req.user.id);
+    res.json({ devices });
+  } catch {
+    res.status(500).json({ error: 'Failed to load devices.' });
+  }
+});
+
+app.delete('/api/devices/:deviceId', requireAuth, async (req, res) => {
+  try {
+    const deviceId = String(req.params.deviceId || '').trim();
+    const removed = await store.deleteDeviceForUser(deviceId, req.user.id);
+    if (!removed) {
+      res.status(404).json({ error: 'Device not found.' });
+      return;
+    }
+    // Disconnect active room if that device was currently streaming
+    for (const room of rooms.values()) {
+      if (room.ownerUserId === req.user.id && room.deviceId === deviceId) {
+        if (room.cameraWs.readyState === WebSocket.OPEN) {
+          room.cameraWs.close(4001, 'Device removed from account');
+        }
+      }
+    }
+    await notifyUserDashboards(req.user.id);
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'Failed to delete device.' });
+  }
+});
+
 app.get('/health', (_req, res) => {
   res.json({
     ok: true,
+    storage: storageMode,
     activeRooms: rooms.size,
     uptimeSeconds: Math.floor(process.uptime()),
   });
@@ -98,35 +290,10 @@ app.get(['/', '/watch', '/watch/:roomId'], (_req, res) => {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 1024 * 1024 });
 
-/**
- * rooms: Map<string, {
- *   roomId: string,
- *   cameraWs: WebSocket,
- *   cameraSecret: string,
- *   pinHash: string,
- *   deviceName: string,
- *   viewers: Map<string, WebSocket>
- * }>
- */
-const rooms = new Map();
-
-/**
- * failedAuthAttempts: Map<string, { count: number, resetAt: number }>
- */
-const failedAuthAttempts = new Map();
-
 function safeSend(ws, payload) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return false;
   ws.send(JSON.stringify(payload));
   return true;
-}
-
-function hashesEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function getClientIp(req) {
@@ -162,9 +329,16 @@ function cleanupSocket(ws) {
   const meta = ws._meta;
   if (!meta) return;
 
-  if (meta.role === 'camera' && meta.roomId) {
+  if (meta.role === 'dashboard' && meta.userId) {
+    const subs = dashboardSockets.get(meta.userId);
+    if (subs) {
+      subs.delete(ws);
+      if (subs.size === 0) dashboardSockets.delete(meta.userId);
+    }
+  } else if (meta.role === 'camera' && meta.roomId) {
     const room = rooms.get(meta.roomId);
     if (room && room.cameraWs === ws) {
+      const ownerId = room.ownerUserId;
       for (const viewerWs of room.viewers.values()) {
         safeSend(viewerWs, {
           type: 'camera_offline',
@@ -173,6 +347,9 @@ function cleanupSocket(ws) {
         });
       }
       rooms.delete(meta.roomId);
+      if (ownerId) {
+        notifyUserDashboards(ownerId).catch(() => {});
+      }
     }
   } else if (meta.role === 'viewer' && meta.roomId && meta.viewerId) {
     const room = rooms.get(meta.roomId);
@@ -183,13 +360,16 @@ function cleanupSocket(ws) {
         viewerId: meta.viewerId,
         viewerCount: room.viewers.size,
       });
+      if (room.ownerUserId) {
+        notifyUserDashboards(room.ownerUserId).catch(() => {});
+      }
     }
   }
 
   ws._meta = null;
 }
 
-function handleRegisterCamera(ws, msg) {
+async function handleRegisterCamera(ws, msg) {
   const roomId = String(msg.roomId || '').trim();
   if (!ROOM_ID_REGEX.test(roomId)) {
     safeSend(ws, {
@@ -210,9 +390,56 @@ function handleRegisterCamera(ws, msg) {
     return;
   }
 
+  let ownerUser = null;
+  let deviceId = null;
+  const authToken = typeof msg.authToken === 'string' ? msg.authToken.trim() : '';
+  if (authToken) {
+    ownerUser = await verifyAuthToken(authToken);
+    if (!ownerUser) {
+      safeSend(ws, {
+        type: 'error',
+        code: 'AUTH_INVALID',
+        message: 'Account session expired. Please sign in again.',
+      });
+      return;
+    }
+    deviceId = String(msg.deviceId || '').trim();
+    if (!DEVICE_ID_REGEX.test(deviceId)) {
+      safeSend(ws, {
+        type: 'error',
+        code: 'INVALID_DEVICE_ID',
+        message: 'Valid device ID is required for account registration.',
+      });
+      return;
+    }
+  }
+
+  const deviceName = String(msg.deviceName || 'Android Camera').slice(0, 64);
+
+  if (ownerUser && deviceId) {
+    try {
+      await store.upsertDevice({
+        deviceId,
+        userId: ownerUser.id,
+        roomId,
+        deviceName,
+      });
+    } catch (err) {
+      safeSend(ws, {
+        type: 'error',
+        code: err.code || 'ROOM_IN_USE',
+        message: err.message || 'Room ID is already owned by another account.',
+      });
+      return;
+    }
+  }
+
   const existing = rooms.get(roomId);
   if (existing && existing.cameraWs !== ws) {
-    if (existing.cameraWs.readyState === WebSocket.OPEN && !hashesEqual(existing.cameraSecret, cameraSecret)) {
+    const sameAccountOwner =
+      ownerUser && existing.ownerUserId && existing.ownerUserId === ownerUser.id;
+    const sameSecret = hashesEqual(existing.cameraSecret, cameraSecret);
+    if (existing.cameraWs.readyState === WebSocket.OPEN && !sameAccountOwner && !sameSecret) {
       safeSend(ws, {
         type: 'error',
         code: 'ROOM_IN_USE',
@@ -226,14 +453,11 @@ function handleRegisterCamera(ws, msg) {
     }
   }
 
-  // Clean up any previous room this socket owned
   if (ws._meta && ws._meta.roomId && ws._meta.roomId !== roomId) {
     cleanupSocket(ws);
   }
 
   const pinHash = typeof msg.pinHash === 'string' ? msg.pinHash.trim().toLowerCase() : '';
-  const deviceName = String(msg.deviceName || 'Android Camera').slice(0, 64);
-
   const viewers = existing ? existing.viewers : new Map();
   const room = {
     roomId,
@@ -241,6 +465,9 @@ function handleRegisterCamera(ws, msg) {
     cameraSecret,
     pinHash,
     deviceName,
+    ownerUserId: ownerUser ? ownerUser.id : null,
+    deviceId,
+    latestStatus: existing ? existing.latestStatus : null,
     viewers,
   };
   rooms.set(roomId, room);
@@ -250,11 +477,11 @@ function handleRegisterCamera(ws, msg) {
     type: 'registered',
     roomId,
     hasPin: pinHash.length > 0,
+    ownerUsername: ownerUser ? ownerUser.username : null,
     viewerCount: viewers.size,
     iceServers: buildIceServers(),
   });
 
-  // Notify any waiting viewers to re-handshake if camera reconnected
   for (const [viewerId] of viewers.entries()) {
     safeSend(ws, {
       type: 'viewer_joined',
@@ -262,9 +489,39 @@ function handleRegisterCamera(ws, msg) {
       viewerCount: viewers.size,
     });
   }
+
+  if (ownerUser) {
+    await notifyUserDashboards(ownerUser.id);
+  }
 }
 
-function handleJoinViewer(ws, msg) {
+async function handleSubscribeDashboard(ws, msg) {
+  const user = await verifyAuthToken(msg.authToken);
+  if (!user) {
+    safeSend(ws, {
+      type: 'dashboard_auth_error',
+      message: 'Session invalid or expired. Please sign in again.',
+    });
+    return;
+  }
+
+  if (ws._meta) {
+    cleanupSocket(ws);
+  }
+
+  ws._meta = { role: 'dashboard', userId: user.id, ip: ws._meta?.ip || 'unknown' };
+  let subs = dashboardSockets.get(user.id);
+  if (!subs) {
+    subs = new Set();
+    dashboardSockets.set(user.id, subs);
+  }
+  subs.add(ws);
+
+  const devices = await getMergedDevicesForUser(user.id);
+  safeSend(ws, { type: 'devices_snapshot', devices });
+}
+
+async function handleJoinViewer(ws, msg) {
   const roomId = String(msg.roomId || '').trim();
   if (!ROOM_ID_REGEX.test(roomId)) {
     safeSend(ws, {
@@ -285,9 +542,17 @@ function handleJoinViewer(ws, msg) {
     return;
   }
 
+  let authorizedByAccount = false;
+  if (typeof msg.authToken === 'string' && msg.authToken.trim() && room.ownerUserId) {
+    const viewerUser = await verifyAuthToken(msg.authToken);
+    if (viewerUser && viewerUser.id === room.ownerUserId) {
+      authorizedByAccount = true;
+    }
+  }
+
   const clientIp = ws._meta?.ip || 'unknown';
   const rateKey = `${clientIp}:${roomId}`;
-  if (room.pinHash) {
+  if (!authorizedByAccount && room.pinHash) {
     if (isRateLimited(rateKey)) {
       safeSend(ws, {
         type: 'auth_failed',
@@ -317,9 +582,16 @@ function handleJoinViewer(ws, msg) {
       return;
     }
     failedAuthAttempts.delete(rateKey);
+  } else if (!authorizedByAccount && room.ownerUserId && !room.pinHash) {
+    // Account-owned cameras without a guest PIN can only be viewed by the owning account
+    safeSend(ws, {
+      type: 'room_error',
+      code: 'ACCOUNT_PRIVATE',
+      message: 'Sign in with the owning PocketCam account to view this camera.',
+    });
+    return;
   }
 
-  // Cleanup prior viewer role if re-joining
   if (ws._meta?.role === 'viewer' && ws._meta.viewerId) {
     cleanupSocket(ws);
   }
@@ -342,6 +614,10 @@ function handleJoinViewer(ws, msg) {
     viewerId,
     viewerCount: room.viewers.size,
   });
+
+  if (room.ownerUserId) {
+    notifyUserDashboards(room.ownerUserId).catch(() => {});
+  }
 }
 
 function handleSignal(ws, msg) {
@@ -382,6 +658,12 @@ function handleControl(ws, msg) {
       payload: msg.payload,
     });
   } else if (meta.role === 'camera') {
+    if (msg.payload && msg.payload.action === 'status') {
+      room.latestStatus = msg.payload;
+      if (room.ownerUserId) {
+        notifyUserDashboards(room.ownerUserId).catch(() => {});
+      }
+    }
     if (msg.targetId) {
       const targetWs = room.viewers.get(String(msg.targetId));
       if (targetWs) {
@@ -403,7 +685,7 @@ wss.on('connection', (ws, req) => {
     ws.isAlive = true;
   });
 
-  ws.on('message', (raw) => {
+  ws.on('message', async (raw) => {
     let msg;
     try {
       msg = JSON.parse(raw.toString('utf8'));
@@ -412,25 +694,32 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    switch (msg.type) {
-      case 'ping':
-        safeSend(ws, { type: 'pong', ts: Date.now() });
-        break;
-      case 'register_camera':
-        handleRegisterCamera(ws, msg);
-        break;
-      case 'join_viewer':
-        handleJoinViewer(ws, msg);
-        break;
-      case 'signal':
-        handleSignal(ws, msg);
-        break;
-      case 'control':
-        handleControl(ws, msg);
-        break;
-      default:
-        safeSend(ws, { type: 'error', code: 'UNKNOWN_TYPE', message: `Unknown message type: ${msg.type}` });
-        break;
+    try {
+      switch (msg.type) {
+        case 'ping':
+          safeSend(ws, { type: 'pong', ts: Date.now() });
+          break;
+        case 'register_camera':
+          await handleRegisterCamera(ws, msg);
+          break;
+        case 'subscribe_dashboard':
+          await handleSubscribeDashboard(ws, msg);
+          break;
+        case 'join_viewer':
+          await handleJoinViewer(ws, msg);
+          break;
+        case 'signal':
+          handleSignal(ws, msg);
+          break;
+        case 'control':
+          handleControl(ws, msg);
+          break;
+        default:
+          safeSend(ws, { type: 'error', code: 'UNKNOWN_TYPE', message: `Unknown message type: ${msg.type}` });
+          break;
+      }
+    } catch (err) {
+      safeSend(ws, { type: 'error', code: 'INTERNAL_ERROR', message: 'Server error handling message.' });
     }
   });
 
@@ -452,8 +741,13 @@ const heartbeatTimer = setInterval(() => {
 
 wss.on('close', () => {
   clearInterval(heartbeatTimer);
+  store.close().catch(() => {});
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`PocketCam signaling & viewer server listening on http://0.0.0.0:${PORT}`);
-});
+(async () => {
+  const info = await store.init();
+  storageMode = info.mode;
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`PocketCam signaling & viewer server (${storageMode}) listening on http://0.0.0.0:${PORT}`);
+  });
+})();

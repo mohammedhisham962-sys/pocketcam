@@ -18,6 +18,8 @@ class SignalingClient(
     private val pinHash: String,
     private val deviceName: String,
     private val cameraSecret: String,
+    private val authToken: String = "",
+    private val deviceId: String = "",
     private val listener: Listener
 ) {
     interface Listener {
@@ -77,6 +79,10 @@ class SignalingClient(
                     .put("pinHash", pinHash)
                     .put("deviceName", deviceName)
                     .put("cameraSecret", cameraSecret)
+                if (authToken.isNotBlank() && deviceId.isNotBlank()) {
+                    register.put("authToken", authToken)
+                    register.put("deviceId", deviceId)
+                }
                 webSocket.send(register.toString())
 
                 pingFuture?.cancel(false)
@@ -126,7 +132,12 @@ class SignalingClient(
                     "error" -> {
                         val code = msg.optString("code")
                         val message = msg.optString("message", "Signaling error")
-                        if (code == "ROOM_IN_USE" || code == "INVALID_ROOM_ID" || code == "INVALID_SECRET") {
+                        if (code == "ROOM_IN_USE" ||
+                            code == "INVALID_ROOM_ID" ||
+                            code == "INVALID_SECRET" ||
+                            code == "AUTH_INVALID" ||
+                            code == "DEVICE_OWNED_BY_OTHER"
+                        ) {
                             stopped = true
                             listener.onFatalError(message)
                         }

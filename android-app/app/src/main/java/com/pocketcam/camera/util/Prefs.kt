@@ -1,11 +1,14 @@
 package com.pocketcam.camera.util
 
 import android.content.Context
+import android.os.Build
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
 
 object Prefs {
+    const val DEFAULT_SERVER_URL = "https://pocketcam.onrender.com"
+
     private const val PREFS_NAME = "pocketcam_prefs"
     private const val KEY_SERVER_URL = "server_url"
     private const val KEY_ROOM_ID = "room_id"
@@ -13,14 +16,21 @@ object Prefs {
     private const val KEY_PIN_ENABLED = "pin_enabled"
     private const val KEY_INCLUDE_PIN_QR = "include_pin_qr"
     private const val KEY_CAMERA_SECRET = "camera_secret"
+    private const val KEY_AUTH_TOKEN = "auth_token"
+    private const val KEY_AUTH_USERNAME = "auth_username"
+    private const val KEY_DEVICE_ID = "device_id"
+    private const val KEY_DEVICE_LABEL = "device_label"
+    private const val KEY_AUTO_START = "auto_start"
 
     private val random = SecureRandom()
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun getServerUrl(context: Context): String =
-        prefs(context).getString(KEY_SERVER_URL, "") ?: ""
+    fun getServerUrl(context: Context): String {
+        val saved = prefs(context).getString(KEY_SERVER_URL, null)
+        return if (saved.isNullOrBlank()) DEFAULT_SERVER_URL else saved
+    }
 
     fun setServerUrl(context: Context, url: String) {
         prefs(context).edit().putString(KEY_SERVER_URL, url.trim()).apply()
@@ -79,6 +89,51 @@ object Prefs {
         val secret = UUID.randomUUID().toString().replace("-", "")
         prefs(context).edit().putString(KEY_CAMERA_SECRET, secret).apply()
         return secret
+    }
+
+    fun getOrCreateDeviceId(context: Context): String {
+        val existing = prefs(context).getString(KEY_DEVICE_ID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val id = "dev_" + UUID.randomUUID().toString().replace("-", "").take(12)
+        prefs(context).edit().putString(KEY_DEVICE_ID, id).apply()
+        return id
+    }
+
+    fun getDeviceLabel(context: Context): String {
+        val saved = prefs(context).getString(KEY_DEVICE_LABEL, null)
+        if (!saved.isNullOrBlank()) return saved
+        return "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "Android Camera" }
+    }
+
+    fun setDeviceLabel(context: Context, label: String) {
+        prefs(context).edit().putString(KEY_DEVICE_LABEL, label.trim()).apply()
+    }
+
+    fun getAuthToken(context: Context): String =
+        prefs(context).getString(KEY_AUTH_TOKEN, "") ?: ""
+
+    fun getAuthUsername(context: Context): String =
+        prefs(context).getString(KEY_AUTH_USERNAME, "") ?: ""
+
+    fun saveAuthSession(context: Context, token: String, username: String) {
+        prefs(context).edit()
+            .putString(KEY_AUTH_TOKEN, token.trim())
+            .putString(KEY_AUTH_USERNAME, username.trim())
+            .apply()
+    }
+
+    fun clearAuthSession(context: Context) {
+        prefs(context).edit()
+            .remove(KEY_AUTH_TOKEN)
+            .remove(KEY_AUTH_USERNAME)
+            .apply()
+    }
+
+    fun isAutoStartEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_START, false)
+
+    fun setAutoStartEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_START, enabled).apply()
     }
 
     fun sha256Hex(input: String): String {

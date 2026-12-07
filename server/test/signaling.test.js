@@ -1,7 +1,9 @@
 const assert = require('assert');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { spawn } = require('child_process');
 const { WebSocket } = require('ws');
 
 function sha256(text) {
@@ -39,34 +41,46 @@ function waitForMessage(ws, predicate, timeoutMs = 4000) {
   });
 }
 
-async function run() {
-  const port = 3456;
-  const serverProc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: {
-      ...process.env,
-      PORT: String(port),
-      TURN_URLS: 'free.expressturn.com:3478, turn:free.expressturn.com:3478?transport=tcp',
-      TURN_USERNAME: 'u1',
-      TURN_CREDENTIAL: 'p1',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+function startServerProcess(port, storeFile) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+        STORE_FILE: storeFile,
+        DATABASE_URL: '',
+        TURN_URLS: 'free.expressturn.com:3478, turn:free.expressturn.com:3478?transport=tcp',
+        TURN_USERNAME: 'u1',
+        TURN_CREDENTIAL: 'p1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
 
-  await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Server failed to start')), 5000);
-    serverProc.stdout.on('data', (chunk) => {
+    const timer = setTimeout(() => {
+      proc.kill();
+      reject(new Error('Server failed to start'));
+    }, 5000);
+
+    proc.stdout.on('data', (chunk) => {
       if (chunk.toString().includes('listening')) {
         clearTimeout(timer);
-        resolve();
+        resolve(proc);
       }
     });
-    serverProc.stderr.on('data', (chunk) => {
+    proc.stderr.on('data', (chunk) => {
       process.stderr.write(chunk);
     });
   });
+}
+
+async function run() {
+  const port = 3456;
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pocketcam-test-'));
+  const storeFile = path.join(tempDir, 'store.json');
+  let serverProc = await startServerProcess(port, storeFile);
 
   try {
-    // 1. Check HTTP endpoints
+    // 1. Check HTTP endpoints & TURN URL normalization
     const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
     assert.strictEqual(healthRes.status, 200);
     const healthJson = await healthRes.json();
@@ -86,7 +100,7 @@ async function run() {
     const watchHtml = await watchRes.text();
     assert.ok(watchHtml.includes('PocketCam'));
 
-    // 2. Connect camera with PIN
+    // 2. Guest Room + PIN flow
     const roomId = 'cam-test01';
     const pin = '4321';
     const cameraWs = new WebSocket(`ws://127.0.0.1:${port}/ws`);
@@ -105,21 +119,18 @@ async function run() {
     const regMsg = await regPromise;
     assert.strictEqual(regMsg.hasPin, true);
 
-    // 3. Viewer without PIN gets auth_required
     const viewerWs = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     await new Promise((r) => viewerWs.once('open', r));
     const authReqPromise = waitForMessage(viewerWs, (m) => m.type === 'auth_required');
     viewerWs.send(JSON.stringify({ type: 'join_viewer', roomId, pinHash: '' }));
     await authReqPromise;
 
-    // 4. Viewer with wrong PIN gets auth_failed
     const authFailPromise = waitForMessage(viewerWs, (m) => m.type === 'auth_failed');
     viewerWs.send(
       JSON.stringify({ type: 'join_viewer', roomId, pinHash: sha256(`${roomId}:9999`) })
     );
     await authFailPromise;
 
-    // 5. Viewer with right PIN joins and exchanges signal + control
     const viewerJoinedCamPromise = waitForMessage(cameraWs, (m) => m.type === 'viewer_joined');
     const joinedViewerPromise = waitForMessage(viewerWs, (m) => m.type === 'joined');
     viewerWs.send(
@@ -131,7 +142,6 @@ async function run() {
     ]);
     assert.strictEqual(camNotice.viewerId, viewerJoined.viewerId);
 
-    // Signal offer camera -> viewer
     const offerPromise = waitForMessage(viewerWs, (m) => m.type === 'signal');
     cameraWs.send(
       JSON.stringify({
@@ -143,7 +153,6 @@ async function run() {
     const offerMsg = await offerPromise;
     assert.strictEqual(offerMsg.payload.sdp, 'v=0-dummy-offer');
 
-    // Control viewer -> camera
     const ctrlPromise = waitForMessage(cameraWs, (m) => m.type === 'control');
     viewerWs.send(JSON.stringify({ type: 'control', payload: { action: 'toggle_torch', enabled: true } }));
     const ctrlMsg = await ctrlPromise;
@@ -154,71 +163,170 @@ async function run() {
     await waitForMessage(cameraWs, (m) => m.type === 'viewer_left');
     cameraWs.close();
 
-    // 6. Two isolated concurrent rooms with separate PINs
-    const cam2Ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
-    const cam3Ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    // 3. Account Registration, Login & Strict Per-Account Device Isolation
+    const regA = await fetch(`http://127.0.0.1:${port}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'alice', password: 'passwordA' }),
+    });
+    assert.strictEqual(regA.status, 201);
+    const userA = await regA.json();
+    assert.ok(userA.token);
+
+    const regB = await fetch(`http://127.0.0.1:${port}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'bob', password: 'passwordB' }),
+    });
+    assert.strictEqual(regB.status, 201);
+    const userB = await regB.json();
+
+    // Wrong password rejected
+    const badLogin = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'alice', password: 'wrong' }),
+    });
+    assert.strictEqual(badLogin.status, 401);
+
+    // Alice connects 2 phones; Bob connects 1 phone
+    const aliceCam1 = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const aliceCam2 = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    const bobCam1 = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     await Promise.all([
-      new Promise((r) => cam2Ws.once('open', r)),
-      new Promise((r) => cam3Ws.once('open', r)),
+      new Promise((r) => aliceCam1.once('open', r)),
+      new Promise((r) => aliceCam2.once('open', r)),
+      new Promise((r) => bobCam1.once('open', r)),
     ]);
 
-    const reg2 = waitForMessage(cam2Ws, (m) => m.type === 'registered');
-    cam2Ws.send(
+    const rA1 = waitForMessage(aliceCam1, (m) => m.type === 'registered');
+    aliceCam1.send(
       JSON.stringify({
         type: 'register_camera',
-        roomId: 'cam-roomA',
-        pinHash: sha256('cam-roomA:1111'),
-        deviceName: 'Phone A',
-        cameraSecret: 'secret-roomA-1234',
+        authToken: userA.token,
+        deviceId: 'dev_alice_01',
+        roomId: 'dev-alice-01',
+        deviceName: 'Alice Kitchen',
+        cameraSecret: 'secret-alice-1',
       })
     );
-    const reg3 = waitForMessage(cam3Ws, (m) => m.type === 'registered');
-    cam3Ws.send(
+    const rA2 = waitForMessage(aliceCam2, (m) => m.type === 'registered');
+    aliceCam2.send(
       JSON.stringify({
         type: 'register_camera',
-        roomId: 'cam-roomB',
-        pinHash: sha256('cam-roomB:2222'),
-        deviceName: 'Phone B',
-        cameraSecret: 'secret-roomB-1234',
+        authToken: userA.token,
+        deviceId: 'dev_alice_02',
+        roomId: 'dev-alice-02',
+        deviceName: 'Alice Garage',
+        cameraSecret: 'secret-alice-2',
       })
     );
-    await Promise.all([reg2, reg3]);
-
-    const multiViewerA = new WebSocket(`ws://127.0.0.1:${port}/ws`);
-    const multiViewerB = new WebSocket(`ws://127.0.0.1:${port}/ws`);
-    await Promise.all([
-      new Promise((r) => multiViewerA.once('open', r)),
-      new Promise((r) => multiViewerB.once('open', r)),
-    ]);
-
-    // Room B PIN fails on Room A
-    const crossFail = waitForMessage(multiViewerA, (m) => m.type === 'auth_failed');
-    multiViewerA.send(
-      JSON.stringify({ type: 'join_viewer', roomId: 'cam-roomA', pinHash: sha256('cam-roomA:2222') })
+    const rB1 = waitForMessage(bobCam1, (m) => m.type === 'registered');
+    bobCam1.send(
+      JSON.stringify({
+        type: 'register_camera',
+        authToken: userB.token,
+        deviceId: 'dev_bob_01',
+        roomId: 'dev-bob-01',
+        deviceName: 'Bob Office',
+        cameraSecret: 'secret-bob-1',
+      })
     );
-    await crossFail;
+    await Promise.all([rA1, rA2, rB1]);
 
-    // Both rooms join concurrently with their own PINs
-    const joinA = waitForMessage(multiViewerA, (m) => m.type === 'joined');
-    const joinB = waitForMessage(multiViewerB, (m) => m.type === 'joined');
-    multiViewerA.send(
-      JSON.stringify({ type: 'join_viewer', roomId: 'cam-roomA', pinHash: sha256('cam-roomA:1111') })
+    // Alice's dashboard subscription only sees Alice's 2 devices
+    const aliceDash = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((r) => aliceDash.once('open', r));
+    const dashSnapPromise = waitForMessage(aliceDash, (m) => m.type === 'devices_snapshot');
+    aliceDash.send(JSON.stringify({ type: 'subscribe_dashboard', authToken: userA.token }));
+    const dashSnap = await dashSnapPromise;
+    assert.strictEqual(dashSnap.devices.length, 2);
+    assert.ok(dashSnap.devices.every((d) => d.roomId.startsWith('dev-alice-')));
+    assert.ok(dashSnap.devices.every((d) => d.online === true));
+
+    // Bob CANNOT view Alice's private account camera
+    const bobViewer = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((r) => bobViewer.once('open', r));
+    const bobDenied = waitForMessage(bobViewer, (m) => m.type === 'room_error');
+    bobViewer.send(
+      JSON.stringify({
+        type: 'join_viewer',
+        roomId: 'dev-alice-01',
+        authToken: userB.token,
+      })
     );
-    multiViewerB.send(
-      JSON.stringify({ type: 'join_viewer', roomId: 'cam-roomB', pinHash: sha256('cam-roomB:2222') })
+    const deniedMsg = await bobDenied;
+    assert.strictEqual(deniedMsg.code, 'ACCOUNT_PRIVATE');
+    bobViewer.close();
+
+    // Alice CAN view her own camera directly via authToken without a PIN
+    const aliceViewer = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((r) => aliceViewer.once('open', r));
+    const aliceJoined = waitForMessage(aliceViewer, (m) => m.type === 'joined');
+    aliceViewer.send(
+      JSON.stringify({
+        type: 'join_viewer',
+        roomId: 'dev-alice-01',
+        authToken: userA.token,
+      })
     );
-    const [resA, resB] = await Promise.all([joinA, joinB]);
-    assert.strictEqual(resA.roomId, 'cam-roomA');
-    assert.strictEqual(resB.roomId, 'cam-roomB');
+    const joinedData = await aliceJoined;
+    assert.strictEqual(joinedData.roomId, 'dev-alice-01');
+    aliceViewer.close();
 
-    multiViewerA.close();
-    multiViewerB.close();
-    cam2Ws.close();
-    cam3Ws.close();
+    aliceDash.close();
+    aliceCam1.close();
+    aliceCam2.close();
+    bobCam1.close();
 
+    // 4. Persistence across server restarts
+    serverProc.kill();
+    await new Promise((r) => setTimeout(r, 300));
+    serverProc = await startServerProcess(port, storeFile);
+
+    const meRes = await fetch(`http://127.0.0.1:${port}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${userA.token}` },
+    });
+    assert.strictEqual(meRes.status, 200);
+    const meJson = await meRes.json();
+    assert.strictEqual(meJson.user.username, 'alice');
+
+    const devRes = await fetch(`http://127.0.0.1:${port}/api/devices`, {
+      headers: { Authorization: `Bearer ${userA.token}` },
+    });
+    assert.strictEqual(devRes.status, 200);
+    const devJson = await devRes.json();
+    assert.strictEqual(devJson.devices.length, 2);
+    assert.strictEqual(devJson.devices[0].online, false);
+
+    // Reconnecting phone marks device online again permanently
+    const reconnectCam = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((r) => reconnectCam.once('open', r));
+    const regAgain = waitForMessage(reconnectCam, (m) => m.type === 'registered');
+    reconnectCam.send(
+      JSON.stringify({
+        type: 'register_camera',
+        authToken: userA.token,
+        deviceId: 'dev_alice_01',
+        roomId: 'dev-alice-01',
+        deviceName: 'Alice Kitchen',
+        cameraSecret: 'secret-alice-1',
+      })
+    );
+    await regAgain;
+
+    const devResAfter = await fetch(`http://127.0.0.1:${port}/api/devices`, {
+      headers: { Authorization: `Bearer ${userA.token}` },
+    });
+    const devAfterJson = await devResAfter.json();
+    const kitchen = devAfterJson.devices.find((d) => d.deviceId === 'dev_alice_01');
+    assert.strictEqual(kitchen.online, true);
+
+    reconnectCam.close();
     console.log('ALL SIGNALING TESTS PASSED');
   } finally {
     serverProc.kill();
+    fs.rmSync(tempDir, { recursive: true, force: true });
   }
 }
 

@@ -74,18 +74,41 @@
   }
 
   const STORAGE_ROOMS_KEY = 'pocketcam_saved_rooms_v1';
+  const STORAGE_AUTH_TOKEN = 'pocketcam_auth_token';
+  const STORAGE_AUTH_USER = 'pocketcam_auth_user';
 
   const els = {
     statusDot: document.getElementById('statusDot'),
     connectionSubtitle: document.getElementById('connectionSubtitle'),
+    accountBadge: document.getElementById('accountBadge'),
     deviceBadge: document.getElementById('deviceBadge'),
     batteryBadge: document.getElementById('batteryBadge'),
     viewersBadge: document.getElementById('viewersBadge'),
     saveCurrentRoomBtn: document.getElementById('saveCurrentRoomBtn'),
     multiViewNavBtn: document.getElementById('multiViewNavBtn'),
+    signOutBtn: document.getElementById('signOutBtn'),
     disconnectBtn: document.getElementById('disconnectBtn'),
 
     connectCard: document.getElementById('connectCard'),
+    tabAccountBtn: document.getElementById('tabAccountBtn'),
+    tabGuestBtn: document.getElementById('tabGuestBtn'),
+    accountPanel: document.getElementById('accountPanel'),
+    guestPanel: document.getElementById('guestPanel'),
+
+    authForm: document.getElementById('authForm'),
+    authTitle: document.getElementById('authTitle'),
+    authUsernameInput: document.getElementById('authUsernameInput'),
+    authPasswordInput: document.getElementById('authPasswordInput'),
+    authError: document.getElementById('authError'),
+    authSubmitBtn: document.getElementById('authSubmitBtn'),
+    authModeToggleBtn: document.getElementById('authModeToggleBtn'),
+
+    myDevicesPanel: document.getElementById('myDevicesPanel'),
+    signedInHeading: document.getElementById('signedInHeading'),
+    openAccountGridBtn: document.getElementById('openAccountGridBtn'),
+    accountDevicesList: document.getElementById('accountDevicesList'),
+    noAccountDevicesNote: document.getElementById('noAccountDevicesNote'),
+
     connectForm: document.getElementById('connectForm'),
     roomInput: document.getElementById('roomInput'),
     pinInput: document.getElementById('pinInput'),
@@ -131,6 +154,7 @@
     remoteTextSendBtn: document.getElementById('remoteTextSendBtn'),
 
     multiStage: document.getElementById('multiStage'),
+    multiTitle: document.getElementById('multiTitle'),
     multiCountBadge: document.getElementById('multiCountBadge'),
     multiAddForm: document.getElementById('multiAddForm'),
     multiLabelInput: document.getElementById('multiLabelInput'),
@@ -141,7 +165,22 @@
     multiGrid: document.getElementById('multiGrid'),
   };
 
-  // --- Local Saved Rooms Storage ---
+  // --- Auth & Persistent Account State ---
+  let authToken = localStorage.getItem(STORAGE_AUTH_TOKEN) || '';
+  let authUser = null;
+  try {
+    const rawUser = localStorage.getItem(STORAGE_AUTH_USER);
+    authUser = rawUser ? JSON.parse(rawUser) : null;
+  } catch {
+    authUser = null;
+  }
+  let isRegisterMode = false;
+  let accountDevices = [];
+  let dashWs = null;
+  let dashPingTimer = null;
+  let dashReconnectTimer = null;
+
+  // --- Local Guest Saved Rooms Storage ---
   function loadSavedRooms() {
     try {
       const raw = localStorage.getItem(STORAGE_ROOMS_KEY);
@@ -202,6 +241,15 @@
     } catch {}
   }
 
+  function formatLastSeen(ts) {
+    if (!ts) return 'never';
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return 'just now';
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+    return `${Math.floor(diffSec / 86400)}d ago`;
+  }
+
   // --- Shared Video Helpers ---
   function applyElementRotation(containerEl, videoEl, deg) {
     const rot = ((deg % 360) + 360) % 360;
@@ -245,6 +293,7 @@
   function createRoomClient({
     roomId,
     pin,
+    useAccountToken = false,
     videoEl,
     onJoined,
     onAuthError,
@@ -395,7 +444,11 @@
       ws.onopen = () => {
         const cleanPin = (pin || '').trim();
         const pinHash = cleanPin ? sha256Hex(`${roomId}:${cleanPin}`) : '';
-        ws.send(JSON.stringify({ type: 'join_viewer', roomId, pinHash }));
+        const joinPayload = { type: 'join_viewer', roomId, pinHash };
+        if (useAccountToken && authToken) {
+          joinPayload.authToken = authToken;
+        }
+        ws.send(JSON.stringify(joinPayload));
         heartbeatTimer = setInterval(() => {
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'ping' }));
@@ -474,6 +527,7 @@
   let currentRoomId = '';
   let currentPin = '';
   let currentLabel = '';
+  let currentUsesAccount = false;
   let videoRotation = 0;
   let remoteTouchActive = true;
   let pointerStart = null;
@@ -493,7 +547,8 @@
   };
 
   // --- Multi-View Grid State ---
-  const gridTiles = new Map(); // roomId -> { el, client, state, rotation }
+  const gridTiles = new Map(); // roomId -> { el, client, isAccountDevice, statusText, ... }
+  let gridMode = 'guest'; // 'account' | 'guest'
 
   function setStatus(state, subtitle) {
     els.statusDot.className = 'brand-dot ' + state;
@@ -508,6 +563,170 @@
   function clearError() {
     els.connectError.hidden = true;
     els.connectError.textContent = '';
+  }
+
+  function updateAuthUI() {
+    const loggedIn = Boolean(authToken && authUser);
+    els.accountBadge.hidden = !loggedIn;
+    els.signOutBtn.hidden = !loggedIn;
+    if (loggedIn) {
+      els.accountBadge.textContent = `👤 ${authUser.username}`;
+      els.signedInHeading.textContent = `${authUser.username}'s Permanent Cameras`;
+      els.authForm.hidden = true;
+      els.myDevicesPanel.hidden = false;
+      renderAccountDevicesList();
+    } else {
+      els.authForm.hidden = false;
+      els.myDevicesPanel.hidden = true;
+      accountDevices = [];
+    }
+  }
+
+  function setAuthSession(token, user) {
+    authToken = token || '';
+    authUser = user || null;
+    try {
+      if (authToken && authUser) {
+        localStorage.setItem(STORAGE_AUTH_TOKEN, authToken);
+        localStorage.setItem(STORAGE_AUTH_USER, JSON.stringify(authUser));
+      } else {
+        localStorage.removeItem(STORAGE_AUTH_TOKEN);
+        localStorage.removeItem(STORAGE_AUTH_USER);
+      }
+    } catch {}
+    updateAuthUI();
+    if (authToken && authUser) {
+      connectDashboardSocket();
+    } else {
+      disconnectDashboardSocket();
+    }
+  }
+
+  function disconnectDashboardSocket() {
+    clearTimeout(dashReconnectTimer);
+    clearInterval(dashPingTimer);
+    if (dashWs) {
+      try { dashWs.close(); } catch {}
+      dashWs = null;
+    }
+  }
+
+  function connectDashboardSocket() {
+    disconnectDashboardSocket();
+    if (!authToken) return;
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    dashWs = new WebSocket(`${proto}//${location.host}/ws`);
+
+    dashWs.onopen = () => {
+      dashWs.send(JSON.stringify({ type: 'subscribe_dashboard', authToken }));
+      dashPingTimer = setInterval(() => {
+        if (dashWs && dashWs.readyState === WebSocket.OPEN) {
+          dashWs.send(JSON.stringify({ type: 'ping' }));
+        }
+      }, 20000);
+    };
+
+    dashWs.onmessage = (event) => {
+      let msg;
+      try { msg = JSON.parse(event.data); } catch { return; }
+      if (msg.type === 'devices_snapshot') {
+        accountDevices = Array.isArray(msg.devices) ? msg.devices : [];
+        renderAccountDevicesList();
+        syncAccountGridTiles();
+      } else if (msg.type === 'dashboard_auth_error') {
+        setAuthSession('', null);
+      }
+    };
+
+    dashWs.onclose = () => {
+      clearInterval(dashPingTimer);
+      if (authToken) {
+        dashReconnectTimer = setTimeout(connectDashboardSocket, 3000);
+      }
+    };
+  }
+
+  async function verifySavedAuthOnLoad() {
+    if (!authToken) {
+      updateAuthUI();
+      return;
+    }
+    try {
+      const res = await fetch('/api/auth/me', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) {
+        setAuthSession('', null);
+        return;
+      }
+      const data = await res.json();
+      setAuthSession(authToken, data.user);
+    } catch {
+      updateAuthUI();
+      connectDashboardSocket();
+    }
+  }
+
+  function renderAccountDevicesList() {
+    els.accountDevicesList.innerHTML = '';
+    els.noAccountDevicesNote.hidden = accountDevices.length > 0;
+    els.openAccountGridBtn.disabled = accountDevices.length === 0;
+
+    for (const dev of accountDevices) {
+      const item = document.createElement('div');
+      item.className = 'saved-room-item';
+
+      const meta = document.createElement('div');
+      meta.className = 'saved-room-meta';
+
+      const title = document.createElement('div');
+      title.className = 'saved-room-name';
+      const badge = document.createElement('span');
+      badge.className = `status-tag ${dev.online ? 'online' : 'offline'}`;
+      badge.textContent = dev.online ? 'ONLINE' : 'OFFLINE';
+      title.append(badge, document.createTextNode(dev.deviceName || dev.roomId));
+
+      const sub = document.createElement('div');
+      sub.className = 'saved-room-id';
+      if (dev.online) {
+        const bat = dev.batteryLevel >= 0 ? ` • ${dev.isCharging ? '⚡' : '🔋'}${dev.batteryLevel}%` : '';
+        const mode = dev.source === 'screen' ? 'Screen Share' : dev.lens === 'front' ? 'Front Cam' : 'Back Cam';
+        sub.textContent = `${dev.roomId} • ${mode}${bat}`;
+      } else {
+        sub.textContent = `${dev.roomId} • Last seen ${formatLastSeen(dev.lastSeenAt)}`;
+      }
+      meta.append(title, sub);
+
+      const actions = document.createElement('div');
+      actions.className = 'saved-room-actions';
+
+      const watchBtn = document.createElement('button');
+      watchBtn.type = 'button';
+      watchBtn.className = 'tile-btn';
+      watchBtn.textContent = 'Watch';
+      watchBtn.disabled = !dev.online;
+      watchBtn.addEventListener('click', () => {
+        connectToRoom(dev.roomId, '', dev.deviceName, true);
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'tile-btn';
+      delBtn.textContent = '✕';
+      delBtn.title = 'Remove device from account';
+      delBtn.addEventListener('click', async () => {
+        if (!confirm(`Remove "${dev.deviceName}" from your account?`)) return;
+        await fetch(`/api/devices/${encodeURIComponent(dev.deviceId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${authToken}` },
+        }).catch(() => {});
+      });
+
+      actions.append(watchBtn, delBtn);
+      item.append(meta, actions);
+      els.accountDevicesList.appendChild(item);
+    }
   }
 
   function updateSpeakerUI() {
@@ -601,7 +820,7 @@
 
   function stopAllGridTiles() {
     for (const tile of gridTiles.values()) {
-      tile.client.stop();
+      tile.client?.stop();
     }
     gridTiles.clear();
     els.multiGrid.innerHTML = '';
@@ -628,9 +847,10 @@
     els.connectBtn.disabled = false;
     setStatus('', 'Remote WebRTC Monitor');
     renderSavedRoomsList();
+    renderAccountDevicesList();
   }
 
-  function connectToRoom(roomId, pin, label = '') {
+  function connectToRoom(roomId, pin, label = '', useAccountToken = false) {
     clearError();
     stopSingleClient();
     stopAllGridTiles();
@@ -638,17 +858,20 @@
     currentRoomId = roomId.trim();
     currentPin = (pin || '').trim();
     currentLabel = (label || '').trim();
+    currentUsesAccount = Boolean(useAccountToken);
     els.connectBtn.disabled = true;
     setStatus('connecting', 'Connecting to signaling server...');
 
     singleClient = createRoomClient({
       roomId: currentRoomId,
       pin: currentPin,
+      useAccountToken: currentUsesAccount,
       videoEl: els.remoteVideo,
       onAuthError: (msg) => {
         stopSingleClient();
         els.connectBtn.disabled = false;
         setStatus('error', 'PIN required');
+        switchHomeTab('guest');
         showError(msg);
         els.pinInput.focus();
       },
@@ -664,7 +887,7 @@
         els.multiStage.hidden = true;
         els.viewerStage.hidden = false;
         els.disconnectBtn.hidden = false;
-        els.saveCurrentRoomBtn.hidden = false;
+        els.saveCurrentRoomBtn.hidden = currentUsesAccount;
         els.multiViewNavBtn.hidden = false;
         els.deviceBadge.hidden = false;
         els.deviceBadge.textContent = currentLabel || msg.deviceName || currentRoomId;
@@ -680,7 +903,7 @@
         els.waitingBanner.hidden = true;
         els.liveChip.classList.add('is-live');
         els.liveLabel.textContent = 'LIVE';
-        setStatus('live', `Live • ${currentRoomId}`);
+        setStatus('live', `Live • ${currentLabel || currentRoomId}`);
         applyVideoRotation();
       },
       onCameraStatus: (st) => applyCameraStatus(st),
@@ -712,7 +935,7 @@
     singleClient.start();
   }
 
-  // --- Saved Rooms UI ---
+  // --- Guest Saved Rooms UI ---
   function renderSavedRoomsList() {
     const rooms = loadSavedRooms();
     els.savedRoomsSection.hidden = rooms.length === 0;
@@ -743,7 +966,7 @@
         els.roomInput.value = room.roomId;
         els.pinInput.value = room.pin || '';
         els.labelInput.value = room.label || '';
-        connectToRoom(room.roomId, room.pin || '', room.label || '');
+        connectToRoom(room.roomId, room.pin || '', room.label || '', false);
       });
 
       const delBtn = document.createElement('button');
@@ -760,10 +983,11 @@
   }
 
   // --- Multi-View Grid Logic ---
-  function openMultiView(roomsToLoad) {
+  function openMultiView(mode) {
     stopSingleClient();
     stopAllGridTiles();
 
+    gridMode = mode || (authToken && authUser ? 'account' : 'guest');
     els.connectCard.hidden = true;
     els.viewerStage.hidden = true;
     els.multiStage.hidden = false;
@@ -773,27 +997,79 @@
     els.deviceBadge.hidden = true;
     els.batteryBadge.hidden = true;
     els.viewersBadge.hidden = true;
-    setStatus('live', 'Multi-Camera Grid');
 
-    const rooms = roomsToLoad || loadSavedRooms();
-    els.multiEmptyState.hidden = rooms.length > 0;
-    for (const r of rooms) {
-      addGridTile(r.roomId, r.pin || '', r.label || r.roomId);
+    if (gridMode === 'account' && authUser) {
+      els.multiTitle.textContent = `${authUser.username}'s Cameras Grid`;
+      setStatus('live', `${authUser.username}'s Cameras Grid`);
+      syncAccountGridTiles();
+    } else {
+      els.multiTitle.textContent = 'Multi-Camera Grid';
+      setStatus('live', 'Multi-Camera Grid');
+      const rooms = loadSavedRooms();
+      for (const r of rooms) {
+        addGridTile({
+          roomId: r.roomId,
+          pin: r.pin || '',
+          label: r.label || r.roomId,
+          useAccountToken: false,
+          onlineHint: true,
+        });
+      }
+      updateMultiCount();
     }
+  }
+
+  function syncAccountGridTiles() {
+    if (els.multiStage.hidden || gridMode !== 'account') return;
+
+    const knownIds = new Set(accountDevices.map((d) => d.roomId));
+    for (const [roomId, tile] of gridTiles.entries()) {
+      if (tile.isAccountDevice && !knownIds.has(roomId)) {
+        tile.client?.stop();
+        tile.el.remove();
+        gridTiles.delete(roomId);
+      }
+    }
+
+    for (const dev of accountDevices) {
+      const existing = gridTiles.get(dev.roomId);
+      if (!existing) {
+        addGridTile({
+          roomId: dev.roomId,
+          pin: '',
+          label: dev.deviceName,
+          useAccountToken: true,
+          isAccountDevice: true,
+          onlineHint: dev.online,
+          lastSeenAt: dev.lastSeenAt,
+        });
+      } else {
+        existing.setOnlineState(dev.online, dev.deviceName, dev.lastSeenAt);
+      }
+    }
+    updateMultiCount();
   }
 
   function updateMultiCount() {
     const count = gridTiles.size;
-    els.multiCountBadge.textContent = `${count} room${count === 1 ? '' : 's'}`;
+    els.multiCountBadge.textContent = `${count} camera${count === 1 ? '' : 's'}`;
     els.multiEmptyState.hidden = count > 0;
   }
 
-  function addGridTile(roomId, pin, label) {
+  function addGridTile({
+    roomId,
+    pin,
+    label,
+    useAccountToken = false,
+    isAccountDevice = false,
+    onlineHint = true,
+    lastSeenAt = 0,
+  }) {
     const cleanId = roomId.trim();
     if (!cleanId) return;
     if (gridTiles.has(cleanId)) {
       const existing = gridTiles.get(cleanId);
-      existing.client.stop();
+      existing.client?.stop();
       existing.el.remove();
       gridTiles.delete(cleanId);
     }
@@ -825,7 +1101,7 @@
     const statusOverlay = document.createElement('div');
     statusOverlay.className = 'multi-tile-status';
     const statusText = document.createElement('div');
-    statusText.textContent = 'Connecting...';
+    statusText.textContent = onlineHint ? 'Connecting...' : `Offline • Last seen ${formatLastSeen(lastSeenAt)}`;
 
     const retryBtn = document.createElement('button');
     retryBtn.type = 'button';
@@ -891,13 +1167,13 @@
     expandBtn.type = 'button';
     expandBtn.className = 'tile-btn';
     expandBtn.textContent = '⤢';
-    expandBtn.title = 'Open Full Controls';
+    expandBtn.title = 'Select & Full Control';
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'tile-btn';
     closeBtn.textContent = '✕';
-    closeBtn.title = 'Remove Tile';
+    closeBtn.title = 'Hide from grid';
 
     actions.append(speakerBtn, flipBtn, flashBtn, rotateBtn, snapBtn, expandBtn, closeBtn);
     bar.append(titleBox, actions);
@@ -907,12 +1183,14 @@
     let tilePin = pin;
     let tileRot = getRoomRotation(cleanId);
     let tileState = { source: 'camera', torchEnabled: false, hasFlash: false };
+    let startedClient = false;
 
     const applyTileRot = () => applyElementRotation(wrap, videoEl, tileRot);
 
     const client = createRoomClient({
       roomId: cleanId,
       pin: tilePin,
+      useAccountToken,
       videoEl,
       onJoined: (msg) => {
         statusOverlay.hidden = false;
@@ -933,6 +1211,7 @@
         chipText.textContent = 'LOCKED';
       },
       onRoomError: (msg) => {
+        startedClient = false;
         statusOverlay.hidden = false;
         statusText.textContent = msg;
         pinForm.hidden = true;
@@ -968,6 +1247,7 @@
         retryBtn.hidden = kind !== 'error';
       },
       onOffline: (msg) => {
+        startedClient = false;
         statusOverlay.hidden = false;
         statusText.textContent = msg;
         retryBtn.hidden = false;
@@ -976,6 +1256,30 @@
       },
     });
 
+    function setOnlineState(isOnline, newLabel, newLastSeen) {
+      if (newLabel) titleStrong.textContent = newLabel;
+      if (isOnline && !startedClient) {
+        startedClient = true;
+        statusOverlay.hidden = false;
+        statusText.textContent = 'Connecting...';
+        retryBtn.hidden = true;
+        chipText.textContent = 'CONNECTING';
+        client.start();
+      } else if (!isOnline) {
+        if (startedClient) {
+          startedClient = false;
+          client.stop();
+        }
+        statusOverlay.hidden = false;
+        statusText.textContent = `Offline • Last seen ${formatLastSeen(newLastSeen)}`;
+        retryBtn.hidden = true;
+        liveChip.classList.remove('is-live');
+        chipText.textContent = 'OFFLINE';
+        flipBtn.disabled = true;
+        flashBtn.disabled = true;
+      }
+    }
+
     pinForm.addEventListener('submit', (e) => {
       e.preventDefault();
       const inputVal = pinForm.querySelector('input').value.trim();
@@ -983,10 +1287,11 @@
       tilePin = inputVal;
       upsertSavedRoom(cleanId, tilePin, titleStrong.textContent);
       client.stop();
-      addGridTile(cleanId, tilePin, titleStrong.textContent);
+      addGridTile({ roomId: cleanId, pin: tilePin, label: titleStrong.textContent });
     });
 
     retryBtn.addEventListener('click', () => {
+      startedClient = true;
       client.stop();
       client.start();
     });
@@ -1012,7 +1317,7 @@
     snapBtn.addEventListener('click', () => downloadSnapshot(videoEl, cleanId, tileRot));
 
     expandBtn.addEventListener('click', () => {
-      connectToRoom(cleanId, tilePin, titleStrong.textContent);
+      connectToRoom(cleanId, tilePin, titleStrong.textContent, useAccountToken);
     });
 
     closeBtn.addEventListener('click', () => {
@@ -1026,12 +1331,80 @@
       new ResizeObserver(() => applyTileRot()).observe(wrap);
     }
 
-    gridTiles.set(cleanId, { el: tileEl, client });
+    gridTiles.set(cleanId, { el: tileEl, client, isAccountDevice, setOnlineState });
     updateMultiCount();
-    client.start();
+
+    if (onlineHint) {
+      startedClient = true;
+      client.start();
+    } else {
+      liveChip.classList.remove('is-live');
+      chipText.textContent = 'OFFLINE';
+      flipBtn.disabled = true;
+      flashBtn.disabled = true;
+    }
   }
 
-  // --- UI Event Listeners ---
+  // --- Home Tabs & Auth Listeners ---
+  function switchHomeTab(tab) {
+    const isAccount = tab === 'account';
+    els.tabAccountBtn.classList.toggle('active', isAccount);
+    els.tabGuestBtn.classList.toggle('active', !isAccount);
+    els.accountPanel.hidden = !isAccount;
+    els.guestPanel.hidden = isAccount;
+  }
+
+  els.tabAccountBtn.addEventListener('click', () => switchHomeTab('account'));
+  els.tabGuestBtn.addEventListener('click', () => switchHomeTab('guest'));
+
+  els.authModeToggleBtn.addEventListener('click', () => {
+    isRegisterMode = !isRegisterMode;
+    els.authError.hidden = true;
+    els.authTitle.textContent = isRegisterMode ? 'Create Your PocketCam Account' : 'Sign In to Your Cameras';
+    els.authSubmitBtn.textContent = isRegisterMode ? 'Create Account' : 'Sign In';
+    els.authModeToggleBtn.textContent = isRegisterMode
+      ? 'Already have an account? Sign In'
+      : 'Need an account? Create Account';
+  });
+
+  els.authForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    els.authError.hidden = true;
+    els.authSubmitBtn.disabled = true;
+    const username = els.authUsernameInput.value.trim();
+    const password = els.authPasswordInput.value;
+    const endpoint = isRegisterMode ? '/api/auth/register' : '/api/auth/login';
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        els.authError.textContent = data.error || 'Authentication failed.';
+        els.authError.hidden = false;
+        els.authSubmitBtn.disabled = false;
+        return;
+      }
+      els.authPasswordInput.value = '';
+      setAuthSession(data.token, data.user);
+    } catch {
+      els.authError.textContent = 'Network error connecting to server.';
+      els.authError.hidden = false;
+    } finally {
+      els.authSubmitBtn.disabled = false;
+    }
+  });
+
+  els.signOutBtn.addEventListener('click', () => {
+    setAuthSession('', null);
+    showConnectHome();
+  });
+
+  els.openAccountGridBtn.addEventListener('click', () => openMultiView('account'));
+
+  // --- Guest Connect Listeners ---
   els.connectForm.addEventListener('submit', (e) => {
     e.preventDefault();
     const roomId = els.roomInput.value.trim();
@@ -1041,7 +1414,7 @@
     if (els.saveRoomCheckbox.checked) {
       upsertSavedRoom(roomId, pin, label);
     }
-    connectToRoom(roomId, pin, label);
+    connectToRoom(roomId, pin, label, false);
   });
 
   els.disconnectBtn.addEventListener('click', showConnectHome);
@@ -1059,7 +1432,7 @@
   });
 
   els.multiViewNavBtn.addEventListener('click', () => openMultiView());
-  els.watchAllSavedBtn.addEventListener('click', () => openMultiView());
+  els.watchAllSavedBtn.addEventListener('click', () => openMultiView('guest'));
   els.multiBackBtn.addEventListener('click', showConnectHome);
 
   els.multiAddForm.addEventListener('submit', (e) => {
@@ -1069,7 +1442,7 @@
     const pin = els.multiPinInput.value.trim();
     const label = els.multiLabelInput.value.trim();
     upsertSavedRoom(roomId, pin, label);
-    addGridTile(roomId, pin, label);
+    addGridTile({ roomId, pin, label });
     els.multiRoomInput.value = '';
     els.multiPinInput.value = '';
     els.multiLabelInput.value = '';
@@ -1280,13 +1653,16 @@
     els.remoteTextInput.value = '';
   });
 
-  // Auto-fill Room ID from /watch/:roomId or ?room=...
+  // Boot UI
   renderSavedRoomsList();
+  verifySavedAuthOnLoad();
+
   const match = location.pathname.match(/^\/watch\/([a-zA-Z0-9_-]{3,48})$/);
   const params = new URLSearchParams(location.search);
   const urlRoom = match ? match[1] : params.get('room');
   const urlPin = params.get('pin');
   if (urlRoom) {
+    switchHomeTab('guest');
     els.roomInput.value = urlRoom;
     const savedMatch = loadSavedRooms().find((r) => r.roomId === urlRoom);
     const initialPin = urlPin || savedMatch?.pin || '';
@@ -1295,6 +1671,6 @@
     if (urlPin) {
       history.replaceState(null, '', `/watch/${urlRoom}`);
     }
-    connectToRoom(urlRoom, initialPin, savedMatch?.label || '');
+    connectToRoom(urlRoom, initialPin, savedMatch?.label || '', false);
   }
 })();

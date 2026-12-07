@@ -1,6 +1,7 @@
 # Node / Server
 node_modules/
 server/.env
+server/data/
 .DS_Store
 
 # Android / Gradle

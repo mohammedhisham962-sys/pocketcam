@@ -17,86 +17,151 @@
         </div>
       </div>
       <div class="top-badges">
+        <span class="pill" id="accountBadge" hidden>Account</span>
         <span class="pill" id="deviceBadge" hidden>Camera</span>
         <span class="pill" id="batteryBadge" hidden>--%</span>
         <span class="pill" id="viewersBadge" hidden>1 watching</span>
         <button class="btn-ghost btn-sm" id="saveCurrentRoomBtn" hidden>Save Room</button>
-        <button class="btn-ghost btn-sm" id="multiViewNavBtn">Multi-View Grid</button>
-        <button class="btn-ghost btn-sm" id="disconnectBtn" hidden>Disconnect</button>
+        <button class="btn-ghost btn-sm" id="multiViewNavBtn">My Cameras Grid</button>
+        <button class="btn-ghost btn-sm" id="signOutBtn" hidden>Sign Out</button>
+        <button class="btn-ghost btn-sm" id="disconnectBtn" hidden>Back</button>
       </div>
     </header>
 
     <main class="main-area">
-      <!-- Connect / Room Card -->
+      <!-- Connect / Account Home Card -->
       <section class="card connect-card" id="connectCard">
-        <div class="card-header">
-          <div class="icon-badge">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M23 7l-7 5 7 5V7z"></path>
-              <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
-            </svg>
-          </div>
-          <div>
-            <h2>Connect to Camera</h2>
-            <p class="muted">Enter the Room ID and PIN shown on your Android device.</p>
+        <div class="tab-bar">
+          <button type="button" class="tab-btn active" id="tabAccountBtn">My Account Cameras</button>
+          <button type="button" class="tab-btn" id="tabGuestBtn">Room ID &amp; PIN</button>
+        </div>
+
+        <!-- Account Panel -->
+        <div id="accountPanel">
+          <!-- Auth Form -->
+          <form id="authForm" class="stack">
+            <div class="card-header compact">
+              <div class="icon-badge">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
+                  <circle cx="12" cy="7" r="4"></circle>
+                </svg>
+              </div>
+              <div>
+                <h2 id="authTitle">Sign In to Your Cameras</h2>
+                <p class="muted">See all phones logged into your account anytime.</p>
+              </div>
+            </div>
+
+            <label class="field">
+              <span>Username</span>
+              <input
+                id="authUsernameInput"
+                type="text"
+                placeholder="e.g. hisham"
+                autocomplete="username"
+                autocapitalize="off"
+                spellcheck="false"
+                required
+              />
+            </label>
+
+            <label class="field">
+              <span>Password</span>
+              <input
+                id="authPasswordInput"
+                type="password"
+                placeholder="At least 4 characters"
+                autocomplete="current-password"
+                required
+              />
+            </label>
+
+            <div class="alert error" id="authError" hidden></div>
+
+            <button type="submit" class="btn-primary" id="authSubmitBtn">Sign In</button>
+            <button type="button" class="btn-ghost" id="authModeToggleBtn">
+              Need an account? Create Account
+            </button>
+          </form>
+
+          <!-- Signed-in My Devices Panel -->
+          <div id="myDevicesPanel" hidden>
+            <div class="saved-rooms-header">
+              <div>
+                <h3 id="signedInHeading">My Permanent Cameras</h3>
+                <p class="muted small-note">Phones logged into this account appear here automatically.</p>
+              </div>
+              <button type="button" class="btn-send" id="openAccountGridBtn">
+                Open Grid View
+              </button>
+            </div>
+
+            <div class="saved-rooms-list" id="accountDevicesList"></div>
+            <p class="muted small-note" id="noAccountDevicesNote" hidden>
+              No phones linked yet. Sign into the same account on PocketCam on your Android phone and tap Start Camera Stream.
+            </p>
           </div>
         </div>
 
-        <form id="connectForm" class="stack">
-          <label class="field">
-            <span>Room ID</span>
-            <input
-              id="roomInput"
-              type="text"
-              placeholder="e.g. cam-847291"
-              autocomplete="off"
-              autocapitalize="off"
-              spellcheck="false"
-              required
-            />
-          </label>
+        <!-- Guest Room ID & PIN Panel -->
+        <div id="guestPanel" hidden>
+          <form id="connectForm" class="stack">
+            <label class="field">
+              <span>Room ID</span>
+              <input
+                id="roomInput"
+                type="text"
+                placeholder="e.g. cam-847291"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                required
+              />
+            </label>
 
-          <label class="field" id="pinField">
-            <span>Access PIN <small class="muted">(if enabled on device)</small></span>
-            <input
-              id="pinInput"
-              type="password"
-              inputmode="numeric"
-              placeholder="Enter PIN"
-              autocomplete="off"
-            />
-          </label>
+            <label class="field" id="pinField">
+              <span>Access PIN <small class="muted">(if enabled on device)</small></span>
+              <input
+                id="pinInput"
+                type="password"
+                inputmode="numeric"
+                placeholder="Enter PIN"
+                autocomplete="off"
+              />
+            </label>
 
-          <label class="field">
-            <span>Device Label <small class="muted">(optional, saved in this browser)</small></span>
-            <input
-              id="labelInput"
-              type="text"
-              placeholder="e.g. Front Door, Garage, Desk Phone"
-              autocomplete="off"
-            />
-          </label>
+            <label class="field">
+              <span>Device Label <small class="muted">(optional, saved in this browser)</small></span>
+              <input
+                id="labelInput"
+                type="text"
+                placeholder="e.g. Front Door, Garage"
+                autocomplete="off"
+              />
+            </label>
 
-          <label class="checkbox-row">
-            <input type="checkbox" id="saveRoomCheckbox" checked />
-            <span>Save room to this browser (remember PIN locally)</span>
-          </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="saveRoomCheckbox" checked />
+              <span>Save room to this browser (remember PIN locally)</span>
+            </label>
 
-          <div class="alert error" id="connectError" hidden></div>
+            <div class="alert error" id="connectError" hidden></div>
 
-          <button type="submit" class="btn-primary" id="connectBtn">
-            Watch Live Stream
-          </button>
-        </form>
-
-        <div class="saved-rooms" id="savedRoomsSection" hidden>
-          <div class="saved-rooms-header">
-            <h3>Saved Rooms</h3>
-            <button type="button" class="btn-ghost btn-sm" id="watchAllSavedBtn">
-              Open All in Grid
+            <button type="submit" class="btn-primary" id="connectBtn">
+              Watch Live Stream
             </button>
+          </form>
+
+          <div class="saved-rooms" id="savedRoomsSection" hidden>
+            <div class="saved-rooms-header">
+              <h3>Saved Guest Rooms</h3>
+              <button type="button" class="btn-ghost btn-sm" id="watchAllSavedBtn">
+                Open in Grid
+              </button>
+            </div>
+            <div class="saved-rooms-list" id="savedRoomsList"></div>
           </div>
-          <div class="saved-rooms-list" id="savedRoomsList"></div>
         </div>
       </section>
 
@@ -207,20 +272,20 @@
       <section class="multi-stage" id="multiStage" hidden>
         <div class="multi-toolbar">
           <div class="multi-toolbar-left">
-            <h2>Multi-Camera Grid</h2>
+            <h2 id="multiTitle">My Cameras Grid</h2>
             <span class="pill" id="multiCountBadge">0 rooms</span>
           </div>
           <form class="multi-add-form" id="multiAddForm">
             <input id="multiLabelInput" type="text" placeholder="Label (optional)" autocomplete="off" />
-            <input id="multiRoomInput" type="text" placeholder="Room ID (e.g. cam-abc123)" autocomplete="off" required />
+            <input id="multiRoomInput" type="text" placeholder="Add Room ID (e.g. cam-abc123)" autocomplete="off" required />
             <input id="multiPinInput" type="password" inputmode="numeric" placeholder="PIN" autocomplete="off" />
-            <button type="submit" class="btn-send">+ Add Room</button>
-            <button type="button" class="btn-ghost" id="multiBackBtn">Single Connect</button>
+            <button type="submit" class="btn-send">+ Add Guest Room</button>
+            <button type="button" class="btn-ghost" id="multiBackBtn">Home</button>
           </form>
         </div>
 
         <div class="multi-empty" id="multiEmptyState" hidden>
-          <p>No rooms added yet. Enter a Room ID &amp; PIN above to monitor multiple cameras side-by-side.</p>
+          <p>No cameras connected yet. Sign into the same account on your Android phone(s) and start streaming, or add a Room ID above.</p>
         </div>
 
         <div class="multi-grid" id="multiGrid"></div>

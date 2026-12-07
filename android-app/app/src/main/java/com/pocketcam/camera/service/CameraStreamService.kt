@@ -49,6 +49,9 @@ class CameraStreamService : LifecycleService() {
         const val EXTRA_ROOM_ID = "extra_room_id"
         const val EXTRA_PIN = "extra_pin"
         const val EXTRA_PIN_ENABLED = "extra_pin_enabled"
+        const val EXTRA_AUTH_TOKEN = "extra_auth_token"
+        const val EXTRA_DEVICE_ID = "extra_device_id"
+        const val EXTRA_DEVICE_NAME = "extra_device_name"
         const val EXTRA_SOURCE = "extra_source"
         const val EXTRA_PROJECTION_DATA = "extra_projection_data"
 
@@ -114,6 +117,9 @@ class CameraStreamService : LifecycleService() {
                 val roomId = intent.getStringExtra(EXTRA_ROOM_ID).orEmpty()
                 val pin = intent.getStringExtra(EXTRA_PIN).orEmpty()
                 val pinEnabled = intent.getBooleanExtra(EXTRA_PIN_ENABLED, true)
+                val authToken = intent.getStringExtra(EXTRA_AUTH_TOKEN).orEmpty()
+                val deviceId = intent.getStringExtra(EXTRA_DEVICE_ID).orEmpty()
+                val deviceName = intent.getStringExtra(EXTRA_DEVICE_NAME).orEmpty()
                 val source = if (intent.getStringExtra(EXTRA_SOURCE) == "screen") {
                     StreamSource.SCREEN
                 } else {
@@ -124,7 +130,17 @@ class CameraStreamService : LifecycleService() {
                     EXTRA_PROJECTION_DATA,
                     Intent::class.java
                 )
-                startStreaming(serverUrl, roomId, pin, pinEnabled, source, projectionData)
+                startStreaming(
+                    serverUrl = serverUrl,
+                    roomId = roomId,
+                    pin = pin,
+                    pinEnabled = pinEnabled,
+                    initialSource = source,
+                    projectionData = projectionData,
+                    authToken = authToken,
+                    deviceId = deviceId,
+                    deviceName = deviceName
+                )
             }
             ACTION_SWITCH_SOURCE -> {
                 val source = if (intent.getStringExtra(EXTRA_SOURCE) == "screen") {
@@ -164,7 +180,10 @@ class CameraStreamService : LifecycleService() {
         pin: String,
         pinEnabled: Boolean,
         initialSource: StreamSource = StreamSource.CAMERA,
-        projectionData: Intent? = null
+        projectionData: Intent? = null,
+        authToken: String = "",
+        deviceId: String = "",
+        deviceName: String = ""
     ) {
         if (serverUrl.isBlank() || roomId.isBlank()) {
             _state.update {
@@ -283,15 +302,25 @@ class CameraStreamService : LifecycleService() {
             manager.attachLocalRenderer(renderer)
         }
 
-        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        val resolvedDeviceName = deviceName.trim().ifBlank {
+            Prefs.getDeviceLabel(applicationContext)
+        }
+        val resolvedDeviceId = deviceId.trim().ifBlank {
+            Prefs.getOrCreateDeviceId(applicationContext)
+        }
+        val resolvedAuthToken = authToken.trim().ifBlank {
+            Prefs.getAuthToken(applicationContext)
+        }
         val cameraSecret = Prefs.getOrCreateCameraSecret(applicationContext)
 
         val signaling = SignalingClient(
             wsUrl = wsUrl,
             roomId = roomId,
             pinHash = pinHash,
-            deviceName = deviceName,
+            deviceName = resolvedDeviceName,
             cameraSecret = cameraSecret,
+            authToken = resolvedAuthToken,
+            deviceId = resolvedDeviceId,
             listener = object : SignalingClient.Listener {
                 override fun onConnectedAndRegistered(iceServersJson: JSONArray, viewerCount: Int) {
                     webRtcManager?.updateIceServers(iceServersJson)
@@ -330,6 +359,9 @@ class CameraStreamService : LifecycleService() {
                 }
 
                 override fun onFatalError(message: String) {
+                    if (message.contains("session expired", ignoreCase = true)) {
+                        Prefs.clearAuthSession(applicationContext)
+                    }
                     _state.update {
                         it.copy(status = ConnectionStatus.ERROR, errorMessage = message)
                     }
