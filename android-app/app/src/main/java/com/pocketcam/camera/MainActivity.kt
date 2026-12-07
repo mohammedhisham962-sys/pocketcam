@@ -31,6 +31,7 @@ import com.pocketcam.camera.model.CameraLens
 import com.pocketcam.camera.model.ConnectionStatus
 import com.pocketcam.camera.model.StreamSource
 import com.pocketcam.camera.model.StreamState
+import com.pocketcam.camera.model.VideoQualityPreset
 import com.pocketcam.camera.service.CameraStreamService
 import com.pocketcam.camera.service.RemoteTouchBridge
 import com.pocketcam.camera.signaling.AuthClient
@@ -54,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private var savedBrightness: Float = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
 
     private var selectedSource: StreamSource = StreamSource.CAMERA
+    private var selectedQuality: VideoQualityPreset = VideoQualityPreset.FHD_1080
     private var pendingActionSource: StreamSource = StreamSource.CAMERA
     private var pendingSwitchWhileLive = false
     private var autoStartAttempted = false
@@ -184,6 +186,8 @@ class MainActivity : AppCompatActivity() {
         binding.etPin.setText(Prefs.getOrCreatePin(this))
         binding.etDeviceName.setText(Prefs.getDeviceLabel(this))
         binding.switchAutoStart.isChecked = Prefs.isAutoStartEnabled(this)
+        selectedQuality = Prefs.getVideoQuality(this)
+        updateQualityButtonsUI()
 
         val pinEnabled = Prefs.isPinEnabled(this)
         binding.switchPinEnabled.isChecked = pinEnabled
@@ -238,6 +242,23 @@ class MainActivity : AppCompatActivity() {
         binding.switchIncludePinInQr.setOnCheckedChangeListener { _, isChecked ->
             Prefs.setIncludePinInQr(this, isChecked)
             refreshShareCard(streamService?.state?.value)
+        }
+
+        val qualityButtons = listOf(
+            binding.btnQualityFhd to VideoQualityPreset.FHD_1080,
+            binding.btnQualityHd to VideoQualityPreset.HD_720,
+            binding.btnQualitySmooth60 to VideoQualityPreset.SMOOTH_60,
+            binding.btnQualitySaver to VideoQualityPreset.SAVER_480
+        )
+        for ((btn, preset) in qualityButtons) {
+            btn.setOnClickListener {
+                selectedQuality = preset
+                Prefs.setVideoQuality(this, preset)
+                updateQualityButtonsUI()
+                if (isStreamActive()) {
+                    streamService?.setVideoQuality(preset)
+                }
+            }
         }
 
         binding.btnToggleStream.setOnClickListener {
@@ -311,6 +332,25 @@ class MainActivity : AppCompatActivity() {
                 "Tap Start Camera Stream to broadcast live video & audio"
             }
         }
+    }
+
+    private fun updateQualityButtonsUI() {
+        val pairs = listOf(
+            binding.btnQualityFhd to VideoQualityPreset.FHD_1080,
+            binding.btnQualityHd to VideoQualityPreset.HD_720,
+            binding.btnQualitySmooth60 to VideoQualityPreset.SMOOTH_60,
+            binding.btnQualitySaver to VideoQualityPreset.SAVER_480
+        )
+        for ((btn, preset) in pairs) {
+            val active = preset == selectedQuality
+            btn.backgroundTintList = ContextCompat.getColorStateList(
+                this,
+                if (active) R.color.accent_blue else android.R.color.transparent
+            )
+        }
+        val mbps = selectedQuality.maxBitrateBps / 1_000_000.0
+        binding.tvQualitySummary.text =
+            "${selectedQuality.targetWidth}x${selectedQuality.targetHeight} • ${selectedQuality.targetFps}fps • up to ${"%.1f".format(mbps)} Mbps • H.264/VP9 + HD Voice"
     }
 
     private fun hasPermission(permission: String): Boolean =
@@ -460,6 +500,10 @@ class MainActivity : AppCompatActivity() {
 
         if (isActive) {
             selectedSource = state.source
+            if (selectedQuality != state.videoQuality) {
+                selectedQuality = state.videoQuality
+                updateQualityButtonsUI()
+            }
             updateSourceButtonsUI()
             if (isScreen) {
                 service.detachLocalRenderer(binding.localSurfaceView)

@@ -328,7 +328,16 @@ html, body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   pointer-events: none;
+}
+
+.overlay-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .live-chip, .lens-chip {
@@ -488,6 +497,46 @@ html, body {
 .zoom-row input[type="range"] {
   flex: 1;
   accent-color: var(--accent);
+}
+
+.quality-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 2px 4px;
+  flex-wrap: wrap;
+}
+
+.quality-select {
+  flex: 1;
+  min-width: 190px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.84rem;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+}
+
+.quality-select:focus {
+  border-color: var(--accent);
+}
+
+.quality-select.compact {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 6px 10px;
+  font-size: 0.78rem;
+}
+
+.quality-stats-inline {
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .video-frame.touch-active {

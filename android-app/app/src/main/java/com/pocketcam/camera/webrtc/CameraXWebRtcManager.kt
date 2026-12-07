@@ -2,16 +2,23 @@ package com.pocketcam.camera.webrtc
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.WindowManager
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
@@ -23,6 +30,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.pocketcam.camera.model.CameraLens
 import com.pocketcam.camera.model.StreamSource
+import com.pocketcam.camera.model.VideoQualityPreset
 import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.AudioSource
@@ -67,7 +75,8 @@ class CameraXWebRtcManager(
             zoomRatio: Float,
             minZoom: Float,
             maxZoom: Float,
-            micEnabled: Boolean
+            micEnabled: Boolean,
+            videoQuality: VideoQualityPreset
         )
         fun onSendSignal(viewerId: String, payload: JSONObject)
         fun onRemoteControlCommand(viewerId: String, command: JSONObject)
@@ -116,6 +125,7 @@ class CameraXWebRtcManager(
     private var minZoom: Float = 1.0f
     private var maxZoom: Float = 4.0f
     private var micEnabled: Boolean = true
+    private var currentQuality: VideoQualityPreset = VideoQualityPreset.FHD_1080
     private var started = false
 
     private var iceServers: List<PeerConnection.IceServer> = listOf(
@@ -125,10 +135,12 @@ class CameraXWebRtcManager(
 
     fun startCapture(
         initialSource: StreamSource = StreamSource.CAMERA,
-        projectionData: Intent? = null
+        projectionData: Intent? = null,
+        initialQuality: VideoQualityPreset = VideoQualityPreset.FHD_1080
     ) {
         if (started) return
         started = true
+        currentQuality = initialQuality
 
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
@@ -160,6 +172,8 @@ class CameraXWebRtcManager(
             mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
             mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
         }
         audioSource = factory.createAudioSource(audioConstraints)
         localAudioTrack = factory.createAudioTrack("pocketcam-audio", audioSource).apply {
@@ -256,7 +270,7 @@ class CameraXWebRtcManager(
             try {
                 capturer.initialize(helper, context.applicationContext, videoSource?.capturerObserver)
                 val (width, height) = computeScreenCaptureSize()
-                capturer.startCapture(width, height, 30)
+                capturer.startCapture(width, height, currentQuality.targetFps)
                 notifyCameraState()
             } catch (e: Exception) {
                 Log.e("PocketCamWebRTC", "Screen capture start failed", e)
@@ -278,15 +292,15 @@ class CameraXWebRtcManager(
             wm.defaultDisplay.getRealMetrics(metrics)
         }
 
-        val rawW = max(2, metrics.widthPixels)
-        val rawH = max(2, metrics.heightPixels)
-        val maxLongSide = 1280.0
+        val rawW = max(16, metrics.widthPixels)
+        val rawH = max(16, metrics.heightPixels)
+        val maxLongSide = currentQuality.targetWidth.toDouble()
         val longSide = max(rawW, rawH).toDouble()
         val scale = if (longSide > maxLongSide) maxLongSide / longSide else 1.0
 
-        val evenW = ((rawW * scale).roundToInt().coerceAtLeast(2)) and -2
-        val evenH = ((rawH * scale).roundToInt().coerceAtLeast(2)) and -2
-        return evenW to evenH
+        val alignedW = ((((rawW * scale) / 16.0).roundToInt()) * 16).coerceAtLeast(16)
+        val alignedH = ((((rawH * scale) / 16.0).roundToInt()) * 16).coerceAtLeast(16)
+        return alignedW to alignedH
     }
 
     private fun stopCameraCaptureInternal() {
@@ -382,21 +396,29 @@ class CameraXWebRtcManager(
             try {
                 val provider = providerFuture.get()
                 cameraProvider = provider
+                val quality = currentQuality
+
+                val selector = if (currentLens == CameraLens.BACK) {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                }
 
                 val resolutionSelector = ResolutionSelector.Builder()
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
                     .setResolutionStrategy(
                         ResolutionStrategy(
-                            Size(1280, 720),
+                            Size(quality.targetWidth, quality.targetHeight),
                             ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
                         )
                     )
                     .build()
 
-                val preview = Preview.Builder()
+                val previewBuilder = Preview.Builder()
                     .setResolutionSelector(resolutionSelector)
                     .setTargetRotation(lastTargetRotation)
-                    .build()
+                applyCamera2QualityOptions(previewBuilder, provider, selector, quality)
+                val preview = previewBuilder.build()
                 activePreview = preview
 
                 preview.setSurfaceProvider(ContextCompat.getMainExecutor(context)) { request ->
@@ -414,12 +436,6 @@ class CameraXWebRtcManager(
                     request.provideSurface(surface, cameraExecutor) {
                         surface.release()
                     }
-                }
-
-                val selector = if (currentLens == CameraLens.BACK) {
-                    CameraSelector.DEFAULT_BACK_CAMERA
-                } else {
-                    CameraSelector.DEFAULT_FRONT_CAMERA
                 }
 
                 provider.unbindAll()
@@ -445,6 +461,88 @@ class CameraXWebRtcManager(
                 callbacks.onError("Failed to start camera: ${e.message}")
             }
         }, ContextCompat.getMainExecutor(context))
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun applyCamera2QualityOptions(
+        previewBuilder: Preview.Builder,
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        quality: VideoQualityPreset
+    ) {
+        try {
+            val cameraInfo = selector.filter(provider.availableCameraInfos).firstOrNull() ?: return
+            val chars = Camera2CameraInfo.extractCameraCharacteristics(cameraInfo)
+            val extender = Camera2Interop.Extender(previewBuilder)
+
+            selectBestFpsRange(
+                chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES),
+                quality.targetFps
+            )?.let { fpsRange ->
+                extender.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+            }
+
+            val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+            if (afModes?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) == true) {
+                extender.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                )
+            }
+
+            val videoStabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+            val opticalStabModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    videoStabModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION) == true -> {
+                    extender.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                    )
+                }
+                videoStabModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true -> {
+                    extender.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    )
+                }
+                opticalStabModes?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true -> {
+                    extender.setCaptureRequestOption(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    )
+                }
+            }
+
+            val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+            if (nrModes?.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) == true) {
+                extender.setCaptureRequestOption(
+                    CaptureRequest.NOISE_REDUCTION_MODE,
+                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                )
+            }
+        } catch (e: Exception) {
+            Log.w("PocketCamWebRTC", "Camera2 quality interop skipped", e)
+        }
+    }
+
+    private fun selectBestFpsRange(ranges: Array<Range<Int>>?, targetFps: Int): Range<Int>? {
+        if (ranges.isNullOrEmpty()) return null
+        val exactUpper = ranges.filter { it.upper == targetFps }
+        val pool = when {
+            exactUpper.isNotEmpty() -> exactUpper
+            else -> {
+                val above = ranges.filter { it.upper > targetFps }
+                if (above.isNotEmpty()) {
+                    val minUpper = above.minOf { it.upper }
+                    above.filter { it.upper == minUpper }
+                } else {
+                    val maxUpper = ranges.maxOf { it.upper }
+                    ranges.filter { it.upper == maxUpper }
+                }
+            }
+        }
+        return pool.maxByOrNull { it.lower }
     }
 
     private fun runOnMain(block: () -> Unit) {
@@ -499,6 +597,29 @@ class CameraXWebRtcManager(
         }
     }
 
+    fun setVideoQuality(preset: VideoQualityPreset) {
+        runOnMain {
+            val changed = preset != currentQuality
+            currentQuality = preset
+            for (session in peers.values) {
+                applyVideoSenderParameters(session.peerConnection, preset)
+            }
+            if (started && changed) {
+                if (currentSource == StreamSource.CAMERA) {
+                    bindCamera()
+                } else {
+                    val (width, height) = computeScreenCaptureSize()
+                    try {
+                        screenCapturer?.changeCaptureFormat(width, height, preset.targetFps)
+                    } catch (e: Exception) {
+                        Log.w("PocketCamWebRTC", "Failed to resize screen capture format", e)
+                    }
+                }
+            }
+            notifyCameraState()
+        }
+    }
+
     fun hasActiveMediaPeers(): Boolean = peers.values.any { session ->
         val s = session.peerConnection.iceConnectionState()
         s == PeerConnection.IceConnectionState.CONNECTED ||
@@ -527,7 +648,19 @@ class CameraXWebRtcManager(
         val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
             override fun onSignalingChange(newState: PeerConnection.SignalingState?) {}
             override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
-                if (newState == PeerConnection.IceConnectionState.FAILED ||
+                if (newState == PeerConnection.IceConnectionState.CONNECTED ||
+                    newState == PeerConnection.IceConnectionState.COMPLETED
+                ) {
+                    val q = currentQuality
+                    try {
+                        peers[viewerId]?.peerConnection?.setBitrate(
+                            q.minBitrateBps,
+                            q.startBitrateBps,
+                            q.maxBitrateBps
+                        )
+                    } catch (_: Exception) {
+                    }
+                } else if (newState == PeerConnection.IceConnectionState.FAILED ||
                     newState == PeerConnection.IceConnectionState.CLOSED
                 ) {
                     removeViewer(viewerId)
@@ -553,21 +686,10 @@ class CameraXWebRtcManager(
         }) ?: return
 
         localVideoTrack?.let { track ->
-            val videoSender = pc.addTrack(track, listOf("pocketcam-stream"))
-            try {
-                val params = videoSender.parameters
-                params.degradationPreference = RtpParameters.DegradationPreference.BALANCED
-                for (encoding in params.encodings) {
-                    encoding.maxBitrateBps = 1_200_000
-                    encoding.minBitrateBps = 150_000
-                    encoding.maxFramerate = 24
-                }
-                videoSender.parameters = params
-            } catch (e: Exception) {
-                Log.w("PocketCamWebRTC", "Unable to tune video sender params", e)
-            }
+            pc.addTrack(track, listOf("pocketcam-stream"))
         }
         localAudioTrack?.let { pc.addTrack(it, listOf("pocketcam-stream")) }
+        applyVideoSenderParameters(pc, currentQuality)
 
         val dc = pc.createDataChannel("controls", DataChannel.Init().apply { ordered = true })
         dc.registerObserver(object : DataChannel.Observer {
@@ -593,19 +715,61 @@ class CameraXWebRtcManager(
         peers[viewerId] = session
 
         val offerConstraints = MediaConstraints()
+        val offerQuality = currentQuality
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription?) {
                 sdp ?: return
+                val tunedDescription = SdpMediaOptimizer.optimizeOfferSdp(sdp.description, offerQuality)
+                val tunedSdp = SessionDescription(sdp.type, tunedDescription)
                 pc.setLocalDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
                         val payload = JSONObject()
                             .put("sdpType", "offer")
-                            .put("sdp", sdp.description)
+                            .put("sdp", tunedSdp.description)
                         callbacks.onSendSignal(viewerId, payload)
                     }
-                }, sdp)
+
+                    override fun onSetFailure(error: String?) {
+                        Log.w("PocketCamWebRTC", "Optimized SDP rejected ($error), falling back to default SDP")
+                        pc.setLocalDescription(object : SimpleSdpObserver() {
+                            override fun onSetSuccess() {
+                                val payload = JSONObject()
+                                    .put("sdpType", "offer")
+                                    .put("sdp", sdp.description)
+                                callbacks.onSendSignal(viewerId, payload)
+                            }
+                        }, sdp)
+                    }
+                }, tunedSdp)
             }
         }, offerConstraints)
+    }
+
+    private fun applyVideoSenderParameters(pc: PeerConnection, preset: VideoQualityPreset) {
+        try {
+            pc.setBitrate(preset.minBitrateBps, preset.startBitrateBps, preset.maxBitrateBps)
+        } catch (e: Exception) {
+            Log.w("PocketCamWebRTC", "Unable to set PeerConnection bitrate", e)
+        }
+        val videoSender = pc.senders.firstOrNull { it.track()?.kind() == "video" } ?: return
+        try {
+            val params = videoSender.parameters
+            params.degradationPreference = if (preset.maintainFramerate) {
+                RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+            } else {
+                RtpParameters.DegradationPreference.BALANCED
+            }
+            for (encoding in params.encodings) {
+                encoding.maxBitrateBps = preset.maxBitrateBps
+                encoding.minBitrateBps = preset.minBitrateBps
+                encoding.maxFramerate = preset.targetFps
+                encoding.bitratePriority = 4.0
+                encoding.networkPriority = 3
+            }
+            videoSender.parameters = params
+        } catch (e: Exception) {
+            Log.w("PocketCamWebRTC", "Unable to tune video sender params", e)
+        }
     }
 
     fun handleViewerSignal(viewerId: String, payload: JSONObject) {
@@ -681,7 +845,8 @@ class CameraXWebRtcManager(
             zoomRatio = zoomRatio,
             minZoom = minZoom,
             maxZoom = maxZoom,
-            micEnabled = micEnabled
+            micEnabled = micEnabled,
+            videoQuality = currentQuality
         )
     }
 

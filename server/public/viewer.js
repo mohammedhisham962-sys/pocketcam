@@ -125,6 +125,7 @@
     remoteVideo: document.getElementById('remoteVideo'),
     liveChip: document.getElementById('liveChip'),
     liveLabel: document.getElementById('liveLabel'),
+    telemetryChip: document.getElementById('telemetryChip'),
     lensChip: document.getElementById('lensChip'),
     waitingBanner: document.getElementById('waitingBanner'),
     waitingText: document.getElementById('waitingText'),
@@ -145,6 +146,8 @@
     zoomRow: document.getElementById('zoomRow'),
     zoomSlider: document.getElementById('zoomSlider'),
     zoomValue: document.getElementById('zoomValue'),
+    qualitySelect: document.getElementById('qualitySelect'),
+    qualityStatsInline: document.getElementById('qualityStatsInline'),
     touchRipple: document.getElementById('touchRipple'),
     remoteTouchDock: document.getElementById('remoteTouchDock'),
     remoteTouchHint: document.getElementById('remoteTouchHint'),
@@ -156,6 +159,7 @@
     multiStage: document.getElementById('multiStage'),
     multiTitle: document.getElementById('multiTitle'),
     multiCountBadge: document.getElementById('multiCountBadge'),
+    gridQualitySelect: document.getElementById('gridQualitySelect'),
     multiAddForm: document.getElementById('multiAddForm'),
     multiLabelInput: document.getElementById('multiLabelInput'),
     multiRoomInput: document.getElementById('multiRoomInput'),
@@ -289,6 +293,87 @@
     link.click();
   }
 
+  function tuneAnswerSdp(sdp) {
+    if (!sdp) return sdp;
+    const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+    const trailing = sdp.endsWith('\n') ? eol : '';
+    const lines = sdp.replace(/\r\n/g, '\n').split('\n');
+    if (lines.length && lines[lines.length - 1] === '') lines.pop();
+
+    const out = [];
+    let section = '';
+    const opusPts = new Set();
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.startsWith('m=')) {
+        section = line.startsWith('m=video ') ? 'video' : line.startsWith('m=audio ') ? 'audio' : 'other';
+        out.push(line);
+        continue;
+      }
+
+      if (section === 'video') {
+        if (line.startsWith('b=AS:') || line.startsWith('b=TIAS:')) {
+          continue;
+        }
+        out.push(line);
+        if (line.startsWith('c=')) {
+          out.push('b=AS:5000');
+        }
+        continue;
+      }
+
+      if (section === 'audio') {
+        const rtpmapMatch = /^a=rtpmap:(\d+)\s+opus\/\d+/i.exec(line.trim());
+        if (rtpmapMatch) {
+          opusPts.add(rtpmapMatch[1]);
+          out.push(line);
+          continue;
+        }
+        const fmtpMatch = /^a=fmtp:(\d+)\s+(.+)$/i.exec(line.trim());
+        if (fmtpMatch && opusPts.has(fmtpMatch[1])) {
+          const kv = new Map();
+          for (const part of fmtpMatch[2].split(';')) {
+            const p = part.trim();
+            if (!p) continue;
+            const eq = p.indexOf('=');
+            if (eq > 0) kv.set(p.slice(0, eq).trim(), p.slice(eq + 1).trim());
+            else kv.set(p, '');
+          }
+          kv.set('maxaveragebitrate', '64000');
+          kv.set('useinbandfec', '1');
+          kv.set('usedtx', '0');
+          const merged = Array.from(kv.entries())
+            .map(([k, v]) => (v === '' ? k : `${k}=${v}`))
+            .join(';');
+          out.push(`a=fmtp:${fmtpMatch[1]} ${merged}`);
+          continue;
+        }
+      }
+
+      out.push(line);
+    }
+
+    return out.join(eol) + trailing;
+  }
+
+  function formatVideoTelemetry(stats, compact = false) {
+    if (!stats || (!stats.width && !stats.height)) return '';
+    const resLabel = compact
+      ? `${Math.min(stats.width || 0, stats.height || 0) || stats.height}p`
+      : `${stats.width}×${stats.height}`;
+    const fpsLabel = stats.fps ? `${stats.fps}fps` : '';
+    const rateLabel = stats.bitrateKbps > 0
+      ? stats.bitrateKbps >= 1000
+        ? `${(stats.bitrateKbps / 1000).toFixed(1)} Mbps`
+        : `${Math.round(stats.bitrateKbps)} kbps`
+      : '';
+    const parts = compact
+      ? [resLabel, fpsLabel, rateLabel]
+      : [resLabel, fpsLabel, rateLabel, stats.codec || ''];
+    return parts.filter(Boolean).join(' • ');
+  }
+
   // --- Shared WebRTC + WebSocket Room Client ---
   function createRoomClient({
     roomId,
@@ -300,6 +385,7 @@
     onRoomError,
     onLive,
     onCameraStatus,
+    onStats,
     onStateMessage,
     onOffline,
   }) {
@@ -310,9 +396,67 @@
     let remoteDescSet = false;
     let pendingIceCandidates = [];
     let heartbeatTimer = null;
+    let statsTimer = null;
+    let lastBytesReceived = 0;
+    let lastStatsAt = 0;
     let stopped = false;
 
+    function stopStatsPolling() {
+      if (statsTimer) {
+        clearInterval(statsTimer);
+        statsTimer = null;
+      }
+      lastBytesReceived = 0;
+      lastStatsAt = 0;
+    }
+
+    function startStatsPolling() {
+      stopStatsPolling();
+      statsTimer = setInterval(async () => {
+        if (!pc || stopped) return;
+        const ice = pc.iceConnectionState;
+        if (ice !== 'connected' && ice !== 'completed') return;
+        try {
+          const reportMap = await pc.getStats();
+          let inbound = null;
+          reportMap.forEach((r) => {
+            if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
+              inbound = r;
+            }
+          });
+          if (!inbound) return;
+
+          const now = Date.now();
+          let bitrateKbps = 0;
+          if (typeof inbound.bytesReceived === 'number') {
+            if (lastStatsAt > 0 && now > lastStatsAt && inbound.bytesReceived >= lastBytesReceived) {
+              bitrateKbps = ((inbound.bytesReceived - lastBytesReceived) * 8) / (now - lastStatsAt);
+            }
+            lastBytesReceived = inbound.bytesReceived;
+            lastStatsAt = now;
+          }
+
+          let codec = '';
+          if (inbound.codecId && reportMap.has(inbound.codecId)) {
+            const codecReport = reportMap.get(inbound.codecId);
+            if (codecReport?.mimeType) {
+              codec = String(codecReport.mimeType).replace(/^video\//i, '').toUpperCase();
+            }
+          }
+
+          onStats?.({
+            width: inbound.frameWidth || videoEl.videoWidth || 0,
+            height: inbound.frameHeight || videoEl.videoHeight || 0,
+            fps: typeof inbound.framesPerSecond === 'number' ? Math.round(inbound.framesPerSecond) : 0,
+            bitrateKbps,
+            codec,
+          });
+        } catch {}
+      }, 2000);
+    }
+
     function closePeer() {
+      stopStatsPolling();
       remoteDescSet = false;
       pendingIceCandidates = [];
       if (dataChannel) {
@@ -395,12 +539,14 @@
       pc.oniceconnectionstatechange = () => {
         const state = pc.iceConnectionState;
         if (state === 'connected' || state === 'completed') {
+          startStatsPolling();
           onLive?.();
         } else if (state === 'checking') {
           onStateMessage?.('connecting', 'Connecting media route (ICE checking)...');
         } else if (state === 'disconnected') {
           onStateMessage?.('connecting', 'Media route interrupted, reconnecting...');
         } else if (state === 'failed') {
+          stopStatsPolling();
           onStateMessage?.('error', 'ICE connection failed. Check TURN credentials or firewall.');
         }
       };
@@ -417,9 +563,15 @@
           try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch {}
         }
         pendingIceCandidates = [];
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        ws.send(JSON.stringify({ type: 'signal', payload: { sdpType: 'answer', sdp: answer.sdp } }));
+        const rawAnswer = await pc.createAnswer();
+        let localDesc = { type: 'answer', sdp: tuneAnswerSdp(rawAnswer.sdp) };
+        try {
+          await pc.setLocalDescription(localDesc);
+        } catch {
+          localDesc = rawAnswer;
+          await pc.setLocalDescription(rawAnswer);
+        }
+        ws.send(JSON.stringify({ type: 'signal', payload: { sdpType: 'answer', sdp: localDesc.sdp } }));
       } else if (payload.candidate) {
         if (!pc) return;
         const candObj = {
@@ -542,6 +694,7 @@
     minZoom: 1.0,
     maxZoom: 4.0,
     micEnabled: true,
+    quality: 'fhd_1080',
     remoteControlSupported: true,
     remoteControlEnabled: false,
   };
@@ -791,6 +944,13 @@
     els.micLabel.textContent = cameraState.micEnabled ? 'Cam Mic On' : 'Cam Mic Muted';
     els.micBtn.classList.toggle('active', Boolean(cameraState.micEnabled));
 
+    if (cameraState.quality && els.qualitySelect) {
+      const hasOption = Array.from(els.qualitySelect.options).some((o) => o.value === cameraState.quality);
+      if (hasOption) {
+        els.qualitySelect.value = cameraState.quality;
+      }
+    }
+
     const minZ = Number(cameraState.minZoom || 1.0);
     const maxZ = Math.max(minZ + 0.1, Number(cameraState.maxZoom || 4.0));
     const curZ = Number(cameraState.zoomRatio || 1.0);
@@ -844,6 +1004,9 @@
     els.deviceBadge.hidden = true;
     els.batteryBadge.hidden = true;
     els.viewersBadge.hidden = true;
+    els.telemetryChip.hidden = true;
+    els.telemetryChip.textContent = 'HD';
+    els.qualityStatsInline.textContent = 'Auto HD';
     els.connectBtn.disabled = false;
     setStatus('', 'Remote WebRTC Monitor');
     renderSavedRoomsList();
@@ -907,6 +1070,14 @@
         applyVideoRotation();
       },
       onCameraStatus: (st) => applyCameraStatus(st),
+      onStats: (st) => {
+        const summary = formatVideoTelemetry(st, false);
+        if (summary) {
+          els.telemetryChip.hidden = false;
+          els.telemetryChip.textContent = summary;
+          els.qualityStatsInline.textContent = summary;
+        }
+      },
       onStateMessage: (dotState, text) => {
         if (dotState === 'error') {
           els.waitingBanner.hidden = false;
@@ -1183,9 +1354,26 @@
     let tilePin = pin;
     let tileRot = getRoomRotation(cleanId);
     let tileState = { source: 'camera', torchEnabled: false, hasFlash: false };
+    let tileStats = null;
     let startedClient = false;
 
     const applyTileRot = () => applyElementRotation(wrap, videoEl, tileRot);
+
+    const refreshTilePill = () => {
+      const isScreen = tileState.source === 'screen';
+      const bat =
+        typeof tileState.batteryLevel === 'number' && tileState.batteryLevel >= 0
+          ? `${tileState.isCharging ? '⚡' : '🔋'}${tileState.batteryLevel}%`
+          : '';
+      const compactStats = formatVideoTelemetry(tileStats, true);
+      batteryPill.textContent = [
+        isScreen ? 'Screen' : tileState.lens === 'front' ? 'Front' : 'Back',
+        compactStats,
+        bat,
+      ]
+        .filter(Boolean)
+        .join(' • ');
+    };
 
     const client = createRoomClient({
       roomId: cleanId,
@@ -1233,13 +1421,11 @@
         flipBtn.disabled = isScreen;
         flashBtn.disabled = isScreen || !tileState.hasFlash;
         flashBtn.classList.toggle('active', !isScreen && Boolean(tileState.torchEnabled));
-        const bat =
-          typeof tileState.batteryLevel === 'number' && tileState.batteryLevel >= 0
-            ? `${tileState.isCharging ? '⚡' : '🔋'}${tileState.batteryLevel}%`
-            : '';
-        batteryPill.textContent = [isScreen ? 'Screen' : tileState.lens === 'front' ? 'Front' : 'Back', bat]
-          .filter(Boolean)
-          .join(' • ');
+        refreshTilePill();
+      },
+      onStats: (st) => {
+        tileStats = st;
+        refreshTilePill();
       },
       onStateMessage: (kind, msg) => {
         statusOverlay.hidden = false;
@@ -1494,6 +1680,20 @@
     zoomDebounceTimer = setTimeout(() => {
       singleClient?.sendControl({ action: 'set_zoom', ratio });
     }, 45);
+  });
+
+  els.qualitySelect?.addEventListener('change', () => {
+    const quality = els.qualitySelect.value;
+    if (!quality) return;
+    singleClient?.sendControl({ action: 'set_quality', quality });
+  });
+
+  els.gridQualitySelect?.addEventListener('change', () => {
+    const quality = els.gridQualitySelect.value;
+    if (!quality) return;
+    for (const tile of gridTiles.values()) {
+      tile.client?.sendControl({ action: 'set_quality', quality });
+    }
   });
 
   els.snapshotBtn.addEventListener('click', () => {

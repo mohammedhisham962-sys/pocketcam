@@ -175,7 +175,10 @@
               <span class="pulse"></span>
               <span id="liveLabel">CONNECTING</span>
             </div>
-            <div class="lens-chip" id="lensChip">Back Camera</div>
+            <div class="overlay-chips">
+              <div class="lens-chip" id="telemetryChip" hidden>HD</div>
+              <div class="lens-chip" id="lensChip">Back Camera</div>
+            </div>
           </div>
 
           <div class="video-center-banner" id="waitingBanner">
@@ -242,6 +245,17 @@
             <span class="zoom-value" id="zoomValue">1.0x</span>
           </div>
 
+          <div class="quality-row">
+            <span class="zoom-caption">Quality</span>
+            <select id="qualitySelect" class="quality-select" title="Adjust live video resolution &amp; bitrate">
+              <option value="fhd_1080">Full HD 1080p • 30fps (up to 5 Mbps)</option>
+              <option value="hd_720">HD 720p • 30fps (up to 2.8 Mbps)</option>
+              <option value="smooth_60">Smooth 60fps • 720p (up to 4.2 Mbps)</option>
+              <option value="saver_480">Data Saver • 480p (up to 950 kbps)</option>
+            </select>
+            <span class="quality-stats-inline" id="qualityStatsInline">Auto HD</span>
+          </div>
+
           <div class="remote-touch-dock" id="remoteTouchDock" hidden>
             <div class="remote-hint" id="remoteTouchHint" hidden>
               Remote Touch is off on the phone. Open PocketCam on your phone and tap <strong>Enable Remote Touch Control</strong>.
@@ -274,6 +288,13 @@
           <div class="multi-toolbar-left">
             <h2 id="multiTitle">My Cameras Grid</h2>
             <span class="pill" id="multiCountBadge">0 rooms</span>
+            <select id="gridQualitySelect" class="quality-select compact" title="Set quality across all live cameras in grid">
+              <option value="">Set All Quality...</option>
+              <option value="fhd_1080">All: Full HD 1080p</option>
+              <option value="hd_720">All: HD 720p</option>
+              <option value="smooth_60">All: Smooth 60fps</option>
+              <option value="saver_480">All: Saver 480p</option>
+            </select>
           </div>
           <form class="multi-add-form" id="multiAddForm">
             <input id="multiLabelInput" type="text" placeholder="Label (optional)" autocomplete="off" />

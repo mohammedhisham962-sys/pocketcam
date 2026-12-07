@@ -27,6 +27,7 @@ import com.pocketcam.camera.model.CameraLens
 import com.pocketcam.camera.model.ConnectionStatus
 import com.pocketcam.camera.model.StreamSource
 import com.pocketcam.camera.model.StreamState
+import com.pocketcam.camera.model.VideoQualityPreset
 import com.pocketcam.camera.signaling.SignalingClient
 import com.pocketcam.camera.util.Prefs
 import com.pocketcam.camera.webrtc.CameraXWebRtcManager
@@ -216,6 +217,7 @@ class CameraStreamService : LifecycleService() {
             ""
         }
 
+        val initialQuality = Prefs.getVideoQuality(applicationContext)
         _state.update {
             it.copy(
                 status = ConnectionStatus.CONNECTING,
@@ -224,6 +226,7 @@ class CameraStreamService : LifecycleService() {
                 roomId = roomId,
                 viewerUrl = viewerUrl,
                 pinEnabled = pinEnabled,
+                videoQuality = initialQuality,
                 remoteControlEnabled = RemoteTouchBridge.isActive(),
                 viewerCount = 0,
                 errorMessage = null
@@ -251,7 +254,8 @@ class CameraStreamService : LifecycleService() {
                     zoomRatio: Float,
                     minZoom: Float,
                     maxZoom: Float,
-                    micEnabled: Boolean
+                    micEnabled: Boolean,
+                    videoQuality: VideoQualityPreset
                 ) {
                     _state.update {
                         it.copy(
@@ -262,7 +266,8 @@ class CameraStreamService : LifecycleService() {
                             zoomRatio = zoomRatio,
                             minZoom = minZoom,
                             maxZoom = maxZoom,
-                            micEnabled = micEnabled
+                            micEnabled = micEnabled,
+                            videoQuality = videoQuality
                         )
                     }
                     val st = _state.value
@@ -297,7 +302,7 @@ class CameraStreamService : LifecycleService() {
             }
         )
         webRtcManager = manager
-        manager.startCapture(initialSource, projectionData)
+        manager.startCapture(initialSource, projectionData, initialQuality)
         pendingRenderer?.let { renderer ->
             manager.attachLocalRenderer(renderer)
         }
@@ -397,6 +402,10 @@ class CameraStreamService : LifecycleService() {
                 webRtcManager?.setZoom(ratio)
             }
             "set_mic" -> webRtcManager?.setMicEnabled(command.optBoolean("enabled", true))
+            "set_quality" -> {
+                val preset = VideoQualityPreset.fromId(command.optString("quality"))
+                setVideoQuality(preset)
+            }
             "request_status" -> sendStatusToViewer(viewerId)
             "touch_tap" -> {
                 if (_state.value.source == StreamSource.SCREEN) {
@@ -449,6 +458,7 @@ class CameraStreamService : LifecycleService() {
             .put("minZoom", st.minZoom.toDouble())
             .put("maxZoom", st.maxZoom.toDouble())
             .put("micEnabled", st.micEnabled)
+            .put("quality", st.videoQuality.id)
             .put("remoteControlSupported", RemoteTouchBridge.isSupported())
             .put("remoteControlEnabled", remoteActive)
             .put("batteryLevel", st.batteryLevel)
@@ -496,6 +506,12 @@ class CameraStreamService : LifecycleService() {
     fun switchCamera() = webRtcManager?.switchCamera()
     fun toggleTorch() = webRtcManager?.setTorch(!_state.value.torchEnabled)
     fun toggleMic() = webRtcManager?.setMicEnabled(!_state.value.micEnabled)
+
+    fun setVideoQuality(preset: VideoQualityPreset) {
+        Prefs.setVideoQuality(applicationContext, preset)
+        _state.update { it.copy(videoQuality = preset) }
+        webRtcManager?.setVideoQuality(preset)
+    }
 
     fun stopStreaming(preserveError: Boolean = false) {
         teardownSessionOnly()

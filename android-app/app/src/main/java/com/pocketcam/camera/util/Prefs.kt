@@ -2,6 +2,7 @@ package com.pocketcam.camera.util
 
 import android.content.Context
 import android.os.Build
+import com.pocketcam.camera.model.VideoQualityPreset
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
@@ -21,6 +22,7 @@ object Prefs {
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_DEVICE_LABEL = "device_label"
     private const val KEY_AUTO_START = "auto_start"
+    private const val KEY_VIDEO_QUALITY = "video_quality"
 
     private val random = SecureRandom()
 
@@ -134,6 +136,13 @@ object Prefs {
 
     fun setAutoStartEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_AUTO_START, enabled).apply()
+    }
+
+    fun getVideoQuality(context: Context): VideoQualityPreset =
+        VideoQualityPreset.fromId(prefs(context).getString(KEY_VIDEO_QUALITY, null))
+
+    fun setVideoQuality(context: Context, preset: VideoQualityPreset) {
+        prefs(context).edit().putString(KEY_VIDEO_QUALITY, preset.id).apply()
     }
 
     fun sha256Hex(input: String): String {
