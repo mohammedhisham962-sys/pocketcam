@@ -22,7 +22,7 @@ let storageMode = 'json';
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '64kb' }));
+app.use(express.json({ limit: '512kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 function loadDotEnvIfPresent(envPath) {
@@ -278,12 +278,23 @@ const rooms = new Map();
 const dashboardSockets = new Map();
 
 /**
+ * deviceChatSockets: Map<string, Set<WebSocket>> keyed by deviceId
+ */
+const deviceChatSockets = new Map();
+
+/**
  * failedAuthAttempts: Map<string, { count: number, resetAt: number }>
  */
 const failedAuthAttempts = new Map();
 
+const CHAT_IMAGE_DATA_URL_REGEX = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i;
+const MAX_CHAT_IMAGE_CHARS = 420_000;
+
 async function getMergedDevicesForUser(userId) {
-  const saved = await store.listDevicesForUser(userId);
+  const [saved, chatSummaries] = await Promise.all([
+    store.listDevicesForUser(userId),
+    store.getLatestChatSummariesForUser(userId),
+  ]);
   return saved.map((dev) => {
     const activeRoom = rooms.get(dev.roomId);
     const online =
@@ -314,6 +325,7 @@ async function getMergedDevicesForUser(userId) {
       isCharging: Boolean(st.isCharging),
       viewerCount: online ? activeRoom.viewers.size : 0,
       lastSeenAt: online ? Date.now() : dev.lastSeenAt,
+      lastMessage: chatSummaries[dev.deviceId] || null,
     };
   });
 }
@@ -330,6 +342,89 @@ async function notifyUserDashboards(userId) {
   for (const ws of subs) {
     safeSend(ws, { type: 'devices_snapshot', devices, diagnostics });
   }
+}
+
+function broadcastChatMessage(message) {
+  if (!message) return;
+  const payload = { type: 'chat_message', message };
+
+  const dashSubs = dashboardSockets.get(message.userId);
+  if (dashSubs) {
+    for (const ws of dashSubs) {
+      safeSend(ws, payload);
+    }
+  }
+
+  const chatSubs = deviceChatSockets.get(message.deviceId);
+  if (chatSubs) {
+    for (const ws of chatSubs) {
+      safeSend(ws, payload);
+    }
+  }
+
+  for (const room of rooms.values()) {
+    if (room.ownerUserId === message.userId && room.deviceId === message.deviceId) {
+      safeSend(room.cameraWs, payload);
+    }
+  }
+}
+
+async function resolveAuthorizedChatThread(token, targetDeviceId) {
+  const details = await verifyCameraAuthToken(token);
+  if (!details) return null;
+  const cleanDeviceId = String(targetDeviceId || '').trim();
+  if (!DEVICE_ID_REGEX.test(cleanDeviceId)) return null;
+  const device = await store.getDeviceById(cleanDeviceId);
+  if (!device || device.userId !== details.user.id) return null;
+  if (details.scope === 'device' && details.deviceId !== device.deviceId) {
+    return null;
+  }
+  return { user: details.user, scope: details.scope, device };
+}
+
+async function persistAndBroadcastChatMessage({ user, scope, device, payload }) {
+  const kind = payload?.kind === 'snapshot' ? 'snapshot' : 'text';
+  const text = String(payload?.text || '').trim().slice(0, 2000);
+  const imageDataUrl = kind === 'snapshot' ? String(payload?.imageDataUrl || '').trim() : '';
+
+  if (kind === 'text' && !text) {
+    const err = new Error('Message text is required.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (kind === 'snapshot') {
+    if (
+      !imageDataUrl ||
+      imageDataUrl.length > MAX_CHAT_IMAGE_CHARS ||
+      !CHAT_IMAGE_DATA_URL_REGEX.test(imageDataUrl)
+    ) {
+      const err = new Error('Snapshot must be a valid JPEG/PNG/WebP image under 400 KB.');
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  let senderRole = 'owner';
+  let senderName = user.username;
+  if (scope === 'device' || payload?.senderRole === 'device') {
+    senderRole = 'device';
+    senderName = device.deviceName || 'Android Camera';
+  }
+
+  const saved = await store.addChatMessage({
+    userId: user.id,
+    deviceId: device.deviceId,
+    roomId: device.roomId,
+    senderRole,
+    senderName,
+    kind,
+    text,
+    imageDataUrl,
+  });
+
+  broadcastChatMessage(saved);
+  notifyUserDashboards(user.id).catch(() => {});
+  return saved;
 }
 
 app.post('/api/auth/register', async (req, res) => {
@@ -379,6 +474,38 @@ app.get('/api/devices', requireAuth, async (req, res) => {
   }
 });
 
+app.post('/api/devices/register', requireAuth, async (req, res) => {
+  try {
+    const deviceId = String(req.body?.deviceId || '').trim();
+    if (!DEVICE_ID_REGEX.test(deviceId)) {
+      res.status(400).json({ error: 'Valid deviceId is required.' });
+      return;
+    }
+    const existing = await store.getDeviceById(deviceId);
+    if (existing && existing.userId !== req.user.id) {
+      res.status(409).json({ error: 'Device ID belongs to another account.' });
+      return;
+    }
+    let roomId = String(req.body?.roomId || existing?.roomId || '').trim();
+    if (!ROOM_ID_REGEX.test(roomId)) {
+      roomId = await generateUniqueRoomId();
+    }
+    const rawName = String(req.body?.deviceName || existing?.deviceName || 'Android Camera').trim();
+    const deviceName = rawName.slice(0, 64) || 'Android Camera';
+    const device = await store.upsertDevice({
+      deviceId,
+      userId: req.user.id,
+      roomId,
+      deviceName,
+    });
+    await notifyUserDashboards(req.user.id);
+    res.status(201).json({ device, ownerUsername: req.user.username });
+  } catch (err) {
+    const status = err.code === 'DEVICE_OWNED_BY_OTHER' ? 409 : 400;
+    res.status(status).json({ error: err.message || 'Failed to register device.' });
+  }
+});
+
 app.delete('/api/devices/:deviceId', requireAuth, async (req, res) => {
   try {
     const deviceId = String(req.params.deviceId || '').trim();
@@ -387,7 +514,7 @@ app.delete('/api/devices/:deviceId', requireAuth, async (req, res) => {
       res.status(404).json({ error: 'Device not found.' });
       return;
     }
-    // Disconnect active room if that device was currently streaming
+    // Disconnect active room and chat sockets for this device
     for (const room of rooms.values()) {
       if (room.ownerUserId === req.user.id && room.deviceId === deviceId) {
         if (room.cameraWs.readyState === WebSocket.OPEN) {
@@ -395,10 +522,66 @@ app.delete('/api/devices/:deviceId', requireAuth, async (req, res) => {
         }
       }
     }
+    const chatSubs = deviceChatSockets.get(deviceId);
+    if (chatSubs) {
+      for (const chatWs of chatSubs) {
+        if (chatWs.readyState === WebSocket.OPEN) {
+          chatWs.close(4001, 'Device removed from account');
+        }
+      }
+      deviceChatSockets.delete(deviceId);
+    }
     await notifyUserDashboards(req.user.id);
     res.json({ ok: true });
   } catch {
     res.status(500).json({ error: 'Failed to delete device.' });
+  }
+});
+
+app.get('/api/chat/:deviceId', async (req, res) => {
+  try {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const thread = await resolveAuthorizedChatThread(token, req.params.deviceId);
+    if (!thread) {
+      res.status(401).json({ error: 'Unauthorized or device not linked.' });
+      return;
+    }
+    const limit = Number(req.query.limit || 80);
+    const messages = await store.listChatMessages(thread.user.id, thread.device.deviceId, limit);
+    res.json({
+      device: {
+        deviceId: thread.device.deviceId,
+        roomId: thread.device.roomId,
+        deviceName: thread.device.deviceName,
+        ownerUsername: thread.user.username,
+      },
+      messages,
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to load messages.' });
+  }
+});
+
+app.post('/api/chat/:deviceId', async (req, res) => {
+  try {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const thread = await resolveAuthorizedChatThread(token, req.params.deviceId);
+    if (!thread) {
+      res.status(401).json({ error: 'Unauthorized or device not linked.' });
+      return;
+    }
+    const saved = await persistAndBroadcastChatMessage({
+      user: thread.user,
+      scope: thread.scope,
+      device: thread.device,
+      payload: req.body || {},
+    });
+    res.status(201).json({ message: saved });
+  } catch (err) {
+    const status = err.statusCode || 500;
+    res.status(status).json({ error: err.message || 'Failed to send message.' });
   }
 });
 
@@ -650,6 +833,12 @@ function cleanupSocket(ws) {
         notifyUserDashboards(room.ownerUserId).catch(() => {});
       }
     }
+  } else if (meta.role === 'device_chat' && meta.deviceId) {
+    const subs = deviceChatSockets.get(meta.deviceId);
+    if (subs) {
+      subs.delete(ws);
+      if (subs.size === 0) deviceChatSockets.delete(meta.deviceId);
+    }
   }
 
   ws._meta = null;
@@ -678,6 +867,7 @@ async function handleRegisterCamera(ws, msg) {
 
   let ownerUser = null;
   let deviceId = null;
+  let tokenScope = null;
   const authToken = typeof msg.authToken === 'string' ? msg.authToken.trim() : '';
   if (authToken) {
     const authDetails = await verifyCameraAuthToken(authToken);
@@ -690,6 +880,7 @@ async function handleRegisterCamera(ws, msg) {
       return;
     }
     ownerUser = authDetails.user;
+    tokenScope = authDetails.scope;
     deviceId = String(msg.deviceId || '').trim();
     if (!DEVICE_ID_REGEX.test(deviceId)) {
       safeSend(ws, {
@@ -777,7 +968,14 @@ async function handleRegisterCamera(ws, msg) {
     viewers,
   };
   rooms.set(roomId, room);
-  ws._meta = { role: 'camera', roomId, ip: ws._meta?.ip || 'unknown' };
+  ws._meta = {
+    role: 'camera',
+    roomId,
+    ownerUserId: ownerUser ? ownerUser.id : null,
+    deviceId,
+    tokenScope,
+    ip: ws._meta?.ip || 'unknown',
+  };
 
   const iceServers = await buildIceServersAsync();
 
@@ -995,6 +1193,205 @@ function handleControl(ws, msg) {
   }
 }
 
+async function handleSubscribeDeviceChat(ws, msg) {
+  const authDetails = await verifyCameraAuthToken(msg.authToken);
+  if (!authDetails) {
+    safeSend(ws, {
+      type: 'chat_auth_error',
+      code: 'AUTH_INVALID',
+      message: 'Account session expired. Please sign in or pair again.',
+    });
+    return;
+  }
+
+  const deviceId = String(msg.deviceId || '').trim();
+  if (!DEVICE_ID_REGEX.test(deviceId)) {
+    safeSend(ws, {
+      type: 'chat_auth_error',
+      code: 'INVALID_DEVICE_ID',
+      message: 'Valid device ID is required for chat.',
+    });
+    return;
+  }
+
+  let device = await store.getDeviceById(deviceId);
+  if (authDetails.scope === 'device') {
+    if (authDetails.deviceId !== deviceId) {
+      safeSend(ws, {
+        type: 'chat_auth_error',
+        code: 'AUTH_INVALID',
+        message: 'Device pairing token does not match this device ID.',
+      });
+      return;
+    }
+    if (!device || device.userId !== authDetails.user.id) {
+      safeSend(ws, {
+        type: 'chat_auth_error',
+        code: 'AUTH_INVALID',
+        message: 'This device was unlinked from the dashboard. Pair again to reconnect.',
+      });
+      return;
+    }
+  } else {
+    if (device && device.userId !== authDetails.user.id) {
+      safeSend(ws, {
+        type: 'chat_auth_error',
+        code: 'DEVICE_OWNED_BY_OTHER',
+        message: 'Device ID belongs to another account.',
+      });
+      return;
+    }
+    if (!device) {
+      let roomId = String(msg.roomId || '').trim();
+      if (!ROOM_ID_REGEX.test(roomId) || (await store.isRoomIdTaken(roomId))) {
+        roomId = await generateUniqueRoomId();
+      }
+      const deviceName = String(msg.deviceName || 'Android Camera').trim().slice(0, 64) || 'Android Camera';
+      device = await store.upsertDevice({
+        deviceId,
+        userId: authDetails.user.id,
+        roomId,
+        deviceName,
+      });
+      await notifyUserDashboards(authDetails.user.id);
+    }
+  }
+
+  if (ws._meta) {
+    cleanupSocket(ws);
+  }
+
+  ws._meta = {
+    role: 'device_chat',
+    userId: authDetails.user.id,
+    deviceId: device.deviceId,
+    roomId: device.roomId,
+    tokenScope: authDetails.scope,
+    ip: ws._meta?.ip || 'unknown',
+  };
+
+  let subs = deviceChatSockets.get(device.deviceId);
+  if (!subs) {
+    subs = new Set();
+    deviceChatSockets.set(device.deviceId, subs);
+  }
+  subs.add(ws);
+
+  const messages = await store.listChatMessages(authDetails.user.id, device.deviceId, 80);
+  safeSend(ws, {
+    type: 'chat_history',
+    deviceId: device.deviceId,
+    roomId: device.roomId,
+    deviceName: device.deviceName,
+    ownerUsername: authDetails.user.username,
+    messages,
+  });
+}
+
+async function handleFetchChat(ws, msg) {
+  const meta = ws._meta;
+  if (!meta) return;
+  let userId = null;
+  let targetDeviceId = '';
+  if (meta.role === 'dashboard') {
+    userId = meta.userId;
+    targetDeviceId = String(msg.deviceId || '').trim();
+  } else if (meta.role === 'device_chat' || meta.role === 'camera') {
+    userId = meta.role === 'camera' ? meta.ownerUserId : meta.userId;
+    targetDeviceId = meta.deviceId || '';
+  }
+  if (!userId || !DEVICE_ID_REGEX.test(targetDeviceId)) return;
+
+  const device = await store.getDeviceById(targetDeviceId);
+  if (!device || device.userId !== userId) {
+    safeSend(ws, {
+      type: 'chat_error',
+      code: 'CHAT_NOT_FOUND',
+      message: 'Device conversation not found.',
+    });
+    return;
+  }
+
+  const limit = Number(msg.limit || 80);
+  const messages = await store.listChatMessages(userId, device.deviceId, limit);
+  safeSend(ws, {
+    type: 'chat_history',
+    deviceId: device.deviceId,
+    roomId: device.roomId,
+    deviceName: device.deviceName,
+    messages,
+  });
+}
+
+async function handleSendChat(ws, msg) {
+  const meta = ws._meta;
+  if (!meta) {
+    safeSend(ws, { type: 'chat_error', code: 'UNAUTHORIZED', message: 'Sign in or link device to chat.' });
+    return;
+  }
+
+  let userId = null;
+  let targetDeviceId = '';
+  let scope = 'account';
+  let forcedRole = 'owner';
+
+  if (meta.role === 'dashboard') {
+    userId = meta.userId;
+    targetDeviceId = String(msg.deviceId || '').trim();
+    scope = 'account';
+    forcedRole = 'owner';
+  } else if (meta.role === 'device_chat') {
+    userId = meta.userId;
+    targetDeviceId = meta.deviceId || '';
+    scope = meta.tokenScope || 'account';
+    forcedRole = 'device';
+  } else if (meta.role === 'camera') {
+    userId = meta.ownerUserId;
+    targetDeviceId = meta.deviceId || '';
+    scope = meta.tokenScope || 'account';
+    forcedRole = 'device';
+  } else {
+    safeSend(ws, { type: 'chat_error', code: 'UNAUTHORIZED', message: 'Chat requires an owner or linked device session.' });
+    return;
+  }
+
+  if (!userId || !DEVICE_ID_REGEX.test(targetDeviceId)) {
+    safeSend(ws, { type: 'chat_error', code: 'INVALID_DEVICE_ID', message: 'Target device ID is required.' });
+    return;
+  }
+
+  const [user, device] = await Promise.all([
+    store.getUserById(userId),
+    store.getDeviceById(targetDeviceId),
+  ]);
+  if (!user || !device || device.userId !== user.id) {
+    safeSend(ws, { type: 'chat_error', code: 'AUTH_INVALID', message: 'Device is not linked to this account.' });
+    return;
+  }
+
+  try {
+    const saved = await persistAndBroadcastChatMessage({
+      user,
+      scope,
+      device,
+      payload: { ...msg, senderRole: forcedRole },
+    });
+    if (msg.clientTempId) {
+      safeSend(ws, {
+        type: 'chat_sent',
+        clientTempId: String(msg.clientTempId),
+        message: saved,
+      });
+    }
+  } catch (err) {
+    safeSend(ws, {
+      type: 'chat_error',
+      code: 'BAD_CHAT_PAYLOAD',
+      message: err.message || 'Could not send message.',
+    });
+  }
+}
+
 wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws._meta = { role: null, ip: getClientIp(req) };
@@ -1022,6 +1419,15 @@ wss.on('connection', (ws, req) => {
           break;
         case 'subscribe_dashboard':
           await handleSubscribeDashboard(ws, msg);
+          break;
+        case 'subscribe_device_chat':
+          await handleSubscribeDeviceChat(ws, msg);
+          break;
+        case 'fetch_chat':
+          await handleFetchChat(ws, msg);
+          break;
+        case 'send_chat':
+          await handleSendChat(ws, msg);
           break;
         case 'join_viewer':
           await handleJoinViewer(ws, msg);

@@ -515,9 +515,109 @@ async function run() {
     assert.strictEqual(ownerJoined.roomId, claimed.roomId);
     ownerViewerWs.close();
 
-    // Unlink paired device as owner -> closes active camera socket & revokes device token
+    // 6. Real-time DM chat, snapshot sharing, and device-scoped chat isolation
+    const deviceChatWs = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((r) => deviceChatWs.once('open', r));
+    const initialHistoryPromise = waitForMessage(deviceChatWs, (m) => m.type === 'chat_history');
+    deviceChatWs.send(
+      JSON.stringify({
+        type: 'subscribe_device_chat',
+        authToken: claimed.token,
+        deviceId: claimed.deviceId,
+      })
+    );
+    const initialHistory = await initialHistoryPromise;
+    assert.strictEqual(initialHistory.deviceId, claimed.deviceId);
+    assert.strictEqual(initialHistory.ownerUsername, 'alice');
+    assert.deepStrictEqual(initialHistory.messages, []);
+
+    const ownerMsgOnDeviceChatPromise = waitForMessage(
+      deviceChatWs,
+      (m) => m.type === 'chat_message' && m.message?.text === 'Hey from web DM!'
+    );
+    const ownerMsgOnCamPromise = waitForMessage(
+      pairedCamWs,
+      (m) => m.type === 'chat_message' && m.message?.text === 'Hey from web DM!'
+    );
+    ownerDashWs.send(
+      JSON.stringify({
+        type: 'send_chat',
+        deviceId: claimed.deviceId,
+        kind: 'text',
+        text: 'Hey from web DM!',
+      })
+    );
+    const [devChatMsg, camChatMsg] = await Promise.all([
+      ownerMsgOnDeviceChatPromise,
+      ownerMsgOnCamPromise,
+    ]);
+    assert.strictEqual(devChatMsg.message.senderRole, 'owner');
+    assert.strictEqual(camChatMsg.message.senderRole, 'owner');
+
+    const ownerSnapPushPromise = waitForMessage(
+      ownerDashWs,
+      (m) => m.type === 'chat_message' && m.message?.kind === 'snapshot'
+    );
+    const snapRes = await fetch(
+      `http://127.0.0.1:${port}/api/chat/${encodeURIComponent(claimed.deviceId)}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${claimed.token}`,
+        },
+        body: JSON.stringify({
+          kind: 'snapshot',
+          text: 'Front porch view',
+          imageDataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+        }),
+      }
+    );
+    assert.strictEqual(snapRes.status, 201);
+    const snapPush = await ownerSnapPushPromise;
+    assert.strictEqual(snapPush.message.senderRole, 'device');
+    assert.strictEqual(snapPush.message.text, 'Front porch view');
+
+    // Cross-device chat isolation check
+    const crossReadRes = await fetch(`http://127.0.0.1:${port}/api/chat/dev-alice-01`, {
+      headers: { Authorization: `Bearer ${claimed.token}` },
+    });
+    assert.strictEqual(crossReadRes.status, 401);
+
+    const badSnapRes = await fetch(
+      `http://127.0.0.1:${port}/api/chat/${encodeURIComponent(claimed.deviceId)}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${claimed.token}`,
+        },
+        body: JSON.stringify({
+          kind: 'snapshot',
+          imageDataUrl: 'javascript:alert(1)',
+        }),
+      }
+    );
+    assert.strictEqual(badSnapRes.status, 400);
+
+    const ownerHistoryRes = await fetch(
+      `http://127.0.0.1:${port}/api/chat/${encodeURIComponent(claimed.deviceId)}`,
+      {
+        headers: { Authorization: `Bearer ${userA.token}` },
+      }
+    );
+    assert.strictEqual(ownerHistoryRes.status, 200);
+    const ownerHistoryJson = await ownerHistoryRes.json();
+    assert.strictEqual(ownerHistoryJson.messages.length, 2);
+    assert.strictEqual(ownerHistoryJson.messages[0].text, 'Hey from web DM!');
+    assert.strictEqual(ownerHistoryJson.messages[1].kind, 'snapshot');
+
+    // Unlink paired device as owner -> closes active camera & chat sockets & revokes device token
     const pairedClosedPromise = new Promise((resolve) => {
       pairedCamWs.once('close', resolve);
+    });
+    const chatClosedPromise = new Promise((resolve) => {
+      deviceChatWs.once('close', resolve);
     });
     const deleteRes = await fetch(
       `http://127.0.0.1:${port}/api/devices/${encodeURIComponent(claimed.deviceId)}`,
@@ -527,7 +627,15 @@ async function run() {
       }
     );
     assert.strictEqual(deleteRes.status, 200);
-    await pairedClosedPromise;
+    await Promise.all([pairedClosedPromise, chatClosedPromise]);
+
+    const revokedChatRes = await fetch(
+      `http://127.0.0.1:${port}/api/chat/${encodeURIComponent(claimed.deviceId)}`,
+      {
+        headers: { Authorization: `Bearer ${claimed.token}` },
+      }
+    );
+    assert.strictEqual(revokedChatRes.status, 401);
 
     const revokedCamWs = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     await new Promise((r) => revokedCamWs.once('open', r));

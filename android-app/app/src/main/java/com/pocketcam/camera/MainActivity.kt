@@ -19,16 +19,20 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.pocketcam.camera.databinding.ActivityMainBinding
 import com.pocketcam.camera.model.CameraLens
+import com.pocketcam.camera.model.ChatMessage
 import com.pocketcam.camera.model.ConnectionStatus
 import com.pocketcam.camera.model.OrientationMode
 import com.pocketcam.camera.model.StreamSource
@@ -37,6 +41,9 @@ import com.pocketcam.camera.model.VideoQualityPreset
 import com.pocketcam.camera.service.CameraStreamService
 import com.pocketcam.camera.service.RemoteTouchBridge
 import com.pocketcam.camera.signaling.AuthClient
+import com.pocketcam.camera.signaling.ChatClient
+import com.pocketcam.camera.ui.ChatAdapter
+import com.pocketcam.camera.util.ImageCodec
 import com.pocketcam.camera.util.PairingPayloadParser
 import com.pocketcam.camera.util.ParsedPairingInput
 import com.pocketcam.camera.util.Prefs
@@ -64,6 +71,29 @@ class MainActivity : AppCompatActivity() {
     private var pendingActionSource: StreamSource = StreamSource.CAMERA
     private var pendingSwitchWhileLive = false
     private var autoStartAttempted = false
+
+    private var chatClient: ChatClient? = null
+    private lateinit var chatAdapter: ChatAdapter
+    private var chatSocketConnected = false
+
+    private val snapshotCameraLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        if (bitmap == null) return@registerForActivityResult
+        val dataUrl = ImageCodec.encodeBitmapToDataUrl(bitmap)
+        bitmap.recycle()
+        sendSnapshotPayload(dataUrl)
+    }
+
+    private val snapshotCameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            snapshotCameraLauncher.launch(null)
+        } else {
+            Toast.makeText(this, "Camera permission is required to capture a photo.", Toast.LENGTH_LONG).show()
+        }
+    }
 
     private val qrScanLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -173,10 +203,28 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        initChatUI()
         initInputs()
         setupListeners()
         updateSourceButtonsUI()
         handleDeepLinkIntent(intent)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    binding.photoLightboxOverlay.visibility == View.VISIBLE -> {
+                        binding.photoLightboxOverlay.visibility = View.GONE
+                    }
+                    binding.settingsOverlay.visibility == View.VISIBLE -> {
+                        binding.settingsOverlay.visibility = View.GONE
+                    }
+                    else -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            }
+        })
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -189,6 +237,7 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         val intent = Intent(this, CameraStreamService::class.java)
         bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+        connectChatIfLinked()
     }
 
     override fun onResume() {
@@ -201,6 +250,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         persistEditableInputs()
+        chatClient?.disconnect()
         streamService?.detachLocalRenderer(binding.localSurfaceView)
         if (bound) {
             unbindService(serviceConnection)
@@ -222,6 +272,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        chatClient?.release()
+        chatClient = null
         if (rendererInitialized) {
             binding.localSurfaceView.release()
             rendererInitialized = false
@@ -275,13 +327,63 @@ class MainActivity : AppCompatActivity() {
             if (isStreamActive()) {
                 streamService?.stopStreaming()
             }
+            chatClient?.disconnect()
+            chatAdapter.submitMessages(emptyList())
             Prefs.clearAuthSession(this)
+            binding.settingsOverlay.visibility = View.GONE
             refreshAccountUI()
             Toast.makeText(
                 this,
                 if (wasDeviceScope) "Device unlinked from dashboard" else "Signed out",
                 Toast.LENGTH_SHORT
             ).show()
+        }
+        binding.btnHeaderSettings.setOnClickListener {
+            binding.settingsOverlay.visibility = View.VISIBLE
+        }
+        binding.btnOpenSettingsOnboarding.setOnClickListener {
+            binding.settingsOverlay.visibility = View.VISIBLE
+        }
+        binding.btnCloseSettings.setOnClickListener {
+            persistEditableInputs()
+            binding.settingsOverlay.visibility = View.GONE
+            refreshHeaderIdentity(streamService?.state?.value)
+        }
+        binding.btnHeaderVideo.setOnClickListener {
+            if (isStreamActive()) {
+                streamService?.stopStreaming()
+                exitBlackoutMode()
+            } else {
+                requestPermissionsFor(selectedSource, switchWhileLive = false)
+            }
+        }
+        binding.btnSwitchSourceQuick.setOnClickListener {
+            val target = if (streamService?.state?.value?.source == StreamSource.SCREEN) {
+                StreamSource.CAMERA
+            } else {
+                StreamSource.SCREEN
+            }
+            selectedSource = target
+            updateSourceButtonsUI()
+            if (isStreamActive()) {
+                requestPermissionsFor(target, switchWhileLive = true)
+            }
+        }
+        binding.btnChatSend.setOnClickListener { sendChatText() }
+        binding.etChatInput.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                sendChatText()
+                true
+            } else {
+                false
+            }
+        }
+        binding.btnChatSnapshot.setOnClickListener { handleChatSnapshotClick() }
+        binding.btnCloseLightbox.setOnClickListener {
+            binding.photoLightboxOverlay.visibility = View.GONE
+        }
+        binding.photoLightboxOverlay.setOnClickListener {
+            binding.photoLightboxOverlay.visibility = View.GONE
         }
         binding.switchAutoStart.setOnCheckedChangeListener { _, isChecked ->
             Prefs.setAutoStartEnabled(this, isChecked)
@@ -582,6 +684,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         ContextCompat.startForegroundService(this, serviceIntent)
+        binding.settingsOverlay.visibility = View.GONE
     }
 
     private fun observeServiceState(service: CameraStreamService) {
@@ -615,6 +718,7 @@ class MainActivity : AppCompatActivity() {
     private fun renderState(state: StreamState, service: CameraStreamService) {
         val isActive = state.status == ConnectionStatus.LIVE || state.status == ConnectionStatus.CONNECTING
         val isScreen = state.source == StreamSource.SCREEN
+        val loggedIn = Prefs.getAuthToken(this).isNotBlank() && Prefs.getAuthUsername(this).isNotBlank()
 
         if (isActive) {
             selectedSource = state.source
@@ -627,6 +731,11 @@ class MainActivity : AppCompatActivity() {
                 updateOrientationButtonsUI()
             }
             updateSourceButtonsUI()
+            binding.onboardingScroll.visibility = View.GONE
+            binding.chatWorkspace.visibility = View.VISIBLE
+            binding.videoCallPanel.visibility = View.VISIBLE
+            binding.dmComposerBar.visibility = if (loggedIn) View.VISIBLE else View.GONE
+
             if (isScreen) {
                 service.detachLocalRenderer(binding.localSurfaceView)
                 binding.previewPlaceholder.visibility = View.VISIBLE
@@ -636,6 +745,10 @@ class MainActivity : AppCompatActivity() {
                 ensureRendererAttached(service)
                 binding.previewPlaceholder.visibility = View.GONE
             }
+            binding.btnSwitchSourceQuick.text = if (isScreen) "Camera" else "Screen"
+            binding.btnHeaderVideo.text = "End Live"
+            binding.btnHeaderVideo.backgroundTintList =
+                ContextCompat.getColorStateList(this, R.color.status_danger)
             binding.btnToggleStream.text = if (isScreen) "Stop Screen Share" else "Stop Camera Stream"
             binding.btnToggleStream.backgroundTintList =
                 ContextCompat.getColorStateList(this, R.color.status_danger)
@@ -643,7 +756,14 @@ class MainActivity : AppCompatActivity() {
         } else {
             service.detachLocalRenderer(binding.localSurfaceView)
             binding.previewPlaceholder.visibility = View.VISIBLE
+            binding.videoCallPanel.visibility = View.GONE
+            binding.onboardingScroll.visibility = if (loggedIn) View.GONE else View.VISIBLE
+            binding.chatWorkspace.visibility = if (loggedIn) View.VISIBLE else View.GONE
+            binding.dmComposerBar.visibility = if (loggedIn) View.VISIBLE else View.GONE
             updateSourceButtonsUI()
+            binding.btnHeaderVideo.text = "Live"
+            binding.btnHeaderVideo.backgroundTintList =
+                ContextCompat.getColorStateList(this, R.color.accent_blue)
             binding.btnToggleStream.backgroundTintList =
                 ContextCompat.getColorStateList(this, R.color.accent_blue)
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -704,12 +824,15 @@ class MainActivity : AppCompatActivity() {
                 state.errorMessage.contains("unlinked", ignoreCase = true) ||
                 state.errorMessage.contains("does not match", ignoreCase = true)
             ) {
+                Prefs.clearAuthSession(this)
+                chatClient?.disconnect()
                 refreshAccountUI()
             }
         } else {
             binding.tvErrorBanner.visibility = View.GONE
         }
 
+        refreshHeaderIdentity(state)
         refreshShareCard(state)
     }
 
@@ -791,6 +914,211 @@ class MainActivity : AppCompatActivity() {
         RemoteTouchBridge.openBatterySettings(this)
     }
 
+    private fun initChatUI() {
+        chatAdapter = ChatAdapter { msg -> openPhotoLightbox(msg) }
+        val lm = LinearLayoutManager(this).apply { stackFromEnd = true }
+        binding.rvChatMessages.layoutManager = lm
+        binding.rvChatMessages.adapter = chatAdapter
+
+        chatClient = ChatClient(object : ChatClient.Listener {
+            override fun onChatHistory(
+                deviceId: String,
+                roomId: String,
+                deviceName: String,
+                ownerUsername: String,
+                messages: List<ChatMessage>
+            ) {
+                if (roomId.isNotBlank() && Prefs.getOrCreateRoomId(this@MainActivity) != roomId) {
+                    Prefs.setRoomId(this@MainActivity, roomId)
+                    binding.etRoomId.setText(roomId)
+                }
+                chatAdapter.submitMessages(messages)
+                updateChatEmptyState()
+                if (messages.isNotEmpty()) {
+                    binding.rvChatMessages.scrollToPosition(messages.size - 1)
+                }
+                refreshHeaderIdentity(streamService?.state?.value)
+            }
+
+            override fun onChatMessage(message: ChatMessage) {
+                val added = chatAdapter.upsertMessage(message)
+                updateChatEmptyState()
+                if (added && chatAdapter.itemCount > 0) {
+                    binding.rvChatMessages.smoothScrollToPosition(chatAdapter.itemCount - 1)
+                }
+            }
+
+            override fun onChatAuthRevoked(message: String) {
+                if (isStreamActive()) {
+                    streamService?.stopStreaming()
+                }
+                Prefs.clearAuthSession(this@MainActivity)
+                chatAdapter.submitMessages(emptyList())
+                refreshAccountUI()
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            }
+
+            override fun onChatConnectionChanged(connected: Boolean) {
+                chatSocketConnected = connected
+                refreshHeaderIdentity(streamService?.state?.value)
+            }
+        })
+    }
+
+    private fun updateChatEmptyState() {
+        val empty = chatAdapter.itemCount == 0
+        binding.chatEmptyState.visibility = if (empty) View.VISIBLE else View.GONE
+        val roomId = Prefs.getOrCreateRoomId(this)
+        val owner = Prefs.getAuthUsername(this)
+        binding.tvChatEmptyMeta.text = if (owner.isNotBlank()) {
+            "Linked to @$owner • ID: $roomId\nSend a message, tap 📷 for a snapshot, or tap Live for HD video."
+        } else {
+            "Tap Live above to share HD video & audio."
+        }
+    }
+
+    private fun refreshHeaderIdentity(state: StreamState?) {
+        val token = Prefs.getAuthToken(this)
+        val owner = Prefs.getAuthUsername(this)
+        val loggedIn = token.isNotBlank() && owner.isNotBlank()
+        val active = state != null &&
+            (state.status == ConnectionStatus.LIVE || state.status == ConnectionStatus.CONNECTING)
+        val roomId = Prefs.getOrCreateRoomId(this)
+
+        if (loggedIn) {
+            val initials = owner.take(2).uppercase()
+            binding.tvHeaderInitials.text = initials.ifBlank { "PC" }
+            binding.tvDmHeaderTitle.text = "@$owner"
+            binding.tvDmHeaderSub.text = when {
+                active && state != null -> "Live • $roomId • ${state.viewerCount} watching"
+                chatSocketConnected -> "Linked • ID: $roomId • Direct Chat Active"
+                else -> "Linked • ID: $roomId • Connecting chat..."
+            }
+        } else {
+            binding.tvHeaderInitials.text = "PC"
+            binding.tvDmHeaderTitle.text = "PocketCam"
+            binding.tvDmHeaderSub.text = when {
+                active && state != null -> "Guest Stream • $roomId • ${state.viewerCount} watching"
+                else -> "Link device or sign in to chat"
+            }
+        }
+        updateChatEmptyState()
+    }
+
+    private fun connectChatIfLinked() {
+        val token = Prefs.getAuthToken(this)
+        val owner = Prefs.getAuthUsername(this)
+        if (token.isBlank() || owner.isBlank()) {
+            chatClient?.disconnect()
+            return
+        }
+        val serverUrl = binding.etServerUrl.text?.toString()?.trim()
+            ?.takeIf { it.isNotBlank() } ?: Prefs.getServerUrl(this)
+        val deviceId = Prefs.getOrCreateDeviceId(this)
+        val roomId = Prefs.getOrCreateRoomId(this)
+        val deviceName = binding.etDeviceName.text?.toString()?.trim()
+            ?.takeIf { it.isNotBlank() } ?: Prefs.getDeviceLabel(this)
+        chatClient?.connect(serverUrl, token, deviceId, roomId, deviceName)
+    }
+
+    private fun sendChatText() {
+        val text = binding.etChatInput.text?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) return
+        val token = Prefs.getAuthToken(this)
+        if (token.isBlank()) {
+            Toast.makeText(this, "Link this device or sign in to send messages.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val serverUrl = Prefs.getServerUrl(this)
+        val deviceId = Prefs.getOrCreateDeviceId(this)
+        binding.btnChatSend.isEnabled = false
+
+        chatClient?.sendMessage(
+            serverUrl = serverUrl,
+            authToken = token,
+            deviceId = deviceId,
+            kind = "text",
+            text = text
+        ) { msg, err ->
+            binding.btnChatSend.isEnabled = true
+            if (err != null || msg == null) {
+                Toast.makeText(this, err ?: "Failed to send message.", Toast.LENGTH_SHORT).show()
+                return@sendMessage
+            }
+            binding.etChatInput.setText("")
+            val added = chatAdapter.upsertMessage(msg)
+            updateChatEmptyState()
+            if (added && chatAdapter.itemCount > 0) {
+                binding.rvChatMessages.smoothScrollToPosition(chatAdapter.itemCount - 1)
+            }
+        }
+    }
+
+    private fun handleChatSnapshotClick() {
+        val token = Prefs.getAuthToken(this)
+        if (token.isBlank()) {
+            Toast.makeText(this, "Link this device first to send snapshots.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val service = streamService
+        if (isStreamActive() && service != null) {
+            binding.btnChatSnapshot.isEnabled = false
+            service.captureSnapshotDataUrl { dataUrl ->
+                binding.btnChatSnapshot.isEnabled = true
+                if (dataUrl.isNullOrBlank()) {
+                    Toast.makeText(this, "Video frame not ready yet — try again.", Toast.LENGTH_SHORT).show()
+                } else {
+                    sendSnapshotPayload(dataUrl)
+                }
+            }
+        } else {
+            if (hasPermission(Manifest.permission.CAMERA)) {
+                snapshotCameraLauncher.launch(null)
+            } else {
+                snapshotCameraPermLauncher.launch(Manifest.permission.CAMERA)
+            }
+        }
+    }
+
+    private fun sendSnapshotPayload(dataUrl: String) {
+        val token = Prefs.getAuthToken(this)
+        if (token.isBlank()) return
+        val serverUrl = Prefs.getServerUrl(this)
+        val deviceId = Prefs.getOrCreateDeviceId(this)
+        val caption = binding.etChatInput.text?.toString()?.trim().orEmpty()
+        binding.btnChatSnapshot.isEnabled = false
+
+        chatClient?.sendMessage(
+            serverUrl = serverUrl,
+            authToken = token,
+            deviceId = deviceId,
+            kind = "snapshot",
+            text = caption,
+            imageDataUrl = dataUrl
+        ) { msg, err ->
+            binding.btnChatSnapshot.isEnabled = true
+            if (err != null || msg == null) {
+                Toast.makeText(this, err ?: "Failed to send snapshot.", Toast.LENGTH_SHORT).show()
+                return@sendMessage
+            }
+            if (caption.isNotEmpty()) {
+                binding.etChatInput.setText("")
+            }
+            val added = chatAdapter.upsertMessage(msg)
+            updateChatEmptyState()
+            if (added && chatAdapter.itemCount > 0) {
+                binding.rvChatMessages.smoothScrollToPosition(chatAdapter.itemCount - 1)
+            }
+        }
+    }
+
+    private fun openPhotoLightbox(msg: ChatMessage) {
+        val bmp = ImageCodec.decodeDataUrlBitmap(msg.id, msg.imageDataUrl) ?: return
+        binding.ivLightboxPhoto.setImageBitmap(bmp)
+        binding.tvLightboxCaption.text = msg.text.ifBlank { "${msg.senderName} Snapshot" }
+        binding.photoLightboxOverlay.visibility = View.VISIBLE
+    }
+
     private fun refreshAccountUI() {
         val token = Prefs.getAuthToken(this)
         val username = Prefs.getAuthUsername(this)
@@ -798,16 +1126,25 @@ class MainActivity : AppCompatActivity() {
         val isDeviceScope = Prefs.getAuthScope(this) == "device"
         binding.accountLoggedOutBox.visibility = if (loggedIn) View.GONE else View.VISIBLE
         binding.accountLoggedInBox.visibility = if (loggedIn) View.VISIBLE else View.GONE
+        if (!isStreamActive()) {
+            binding.onboardingScroll.visibility = if (loggedIn) View.GONE else View.VISIBLE
+            binding.chatWorkspace.visibility = if (loggedIn) View.VISIBLE else View.GONE
+            binding.dmComposerBar.visibility = if (loggedIn) View.VISIBLE else View.GONE
+        }
         if (loggedIn) {
             if (isDeviceScope) {
                 val assignedId = Prefs.getOrCreateRoomId(this)
-                binding.tvSignedInUser.text = "Linked to $username • ID: $assignedId"
+                binding.tvSignedInUser.text = "Linked to @$username • ID: $assignedId"
                 binding.btnSignOut.text = "Unlink"
             } else {
-                binding.tvSignedInUser.text = "Signed in as $username"
+                binding.tvSignedInUser.text = "Signed in as @$username"
                 binding.btnSignOut.text = "Sign Out"
             }
+            connectChatIfLinked()
+        } else {
+            chatClient?.disconnect()
         }
+        refreshHeaderIdentity(streamService?.state?.value)
     }
 
     private fun handleDeepLinkIntent(incoming: Intent?) {
@@ -864,7 +1201,7 @@ class MainActivity : AppCompatActivity() {
                 .setTitle("Link Phone to $ownerUsername?")
                 .setMessage(
                     "This phone will be assigned a unique Device ID & Room ID under $ownerUsername's PocketCam web dashboard.\n\n" +
-                        "Live camera & microphone will be accessible from that dashboard while streaming is active. You can stop streaming or unlink anytime."
+                        "Live chat, snapshots, and camera/microphone streaming will appear under that dashboard while active. You can stop streaming or unlink anytime."
                 )
                 .setPositiveButton("Approve & Connect") { _, _ ->
                     completePairingClaim(targetServer, parsed.code)
@@ -902,7 +1239,7 @@ class MainActivity : AppCompatActivity() {
             refreshAccountUI()
             Toast.makeText(
                 this,
-                "Linked to ${claim.ownerUsername} (ID: ${claim.roomId}). Starting camera...",
+                "Linked to ${claim.ownerUsername} (ID: ${claim.roomId}). Direct Chat & Camera ready!",
                 Toast.LENGTH_LONG
             ).show()
             selectedSource = StreamSource.CAMERA
@@ -935,22 +1272,37 @@ class MainActivity : AppCompatActivity() {
         binding.btnAuthSignIn.text = "Please wait..."
 
         AuthClient.authenticate(rawServer, username, password, register) { token, cleanUser, err ->
-            binding.btnAuthSignIn.isEnabled = true
-            binding.btnAuthRegister.isEnabled = true
-            binding.btnAuthSignIn.text = "Sign In"
             if (err != null || token.isNullOrBlank() || cleanUser.isNullOrBlank()) {
+                binding.btnAuthSignIn.isEnabled = true
+                binding.btnAuthRegister.isEnabled = true
+                binding.btnAuthSignIn.text = "Sign In"
                 Toast.makeText(this, err ?: "Authentication failed", Toast.LENGTH_LONG).show()
                 return@authenticate
             }
             Prefs.saveAuthSession(this, token, cleanUser)
-            binding.etRoomId.setText(Prefs.getOrCreateRoomId(this))
-            binding.etAuthPassword.setText("")
-            refreshAccountUI()
-            Toast.makeText(
-                this,
-                "Signed in as $cleanUser. Start streaming to link this phone permanently!",
-                Toast.LENGTH_LONG
-            ).show()
+            val deviceId = Prefs.getOrCreateDeviceId(this)
+            val localRoomId = Prefs.getOrCreateRoomId(this)
+            val label = binding.etDeviceName.text?.toString()?.trim()
+                ?.takeIf { it.isNotBlank() } ?: Prefs.getDeviceLabel(this)
+
+            AuthClient.registerDevice(rawServer, token, deviceId, localRoomId, label) { assignedRoom, _ ->
+                binding.btnAuthSignIn.isEnabled = true
+                binding.btnAuthRegister.isEnabled = true
+                binding.btnAuthSignIn.text = "Sign In"
+                if (!assignedRoom.isNullOrBlank()) {
+                    Prefs.setRoomId(this, assignedRoom)
+                    binding.etRoomId.setText(assignedRoom)
+                } else {
+                    binding.etRoomId.setText(localRoomId)
+                }
+                binding.etAuthPassword.setText("")
+                refreshAccountUI()
+                Toast.makeText(
+                    this,
+                    "Signed in as @$cleanUser. Direct Chat & Live Camera ready!",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 

@@ -35,6 +35,7 @@ import com.pocketcam.camera.model.CameraLens
 import com.pocketcam.camera.model.OrientationMode
 import com.pocketcam.camera.model.StreamSource
 import com.pocketcam.camera.model.VideoQualityPreset
+import com.pocketcam.camera.util.ImageCodec
 import org.json.JSONArray
 import org.json.JSONObject
 import org.webrtc.AudioSource
@@ -56,6 +57,8 @@ import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoFrame
+import org.webrtc.VideoSink
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import org.webrtc.audio.JavaAudioDeviceModule
@@ -63,6 +66,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -1209,6 +1213,49 @@ class CameraXWebRtcManager(
             maxExposure = maxExposure,
             talkbackActive = talkbackRouted
         )
+    }
+
+    fun captureSnapshotDataUrl(onResult: (String?) -> Unit) {
+        runOnMain {
+            val track = localVideoTrack
+            if (!started || releasing || track == null) {
+                onResult(null)
+                return@runOnMain
+            }
+            val done = AtomicBoolean(false)
+            lateinit var sink: VideoSink
+            val timeoutRunnable = Runnable {
+                if (done.compareAndSet(false, true)) {
+                    try {
+                        track.removeSink(sink)
+                    } catch (_: Exception) {
+                    }
+                    onResult(null)
+                }
+            }
+            sink = VideoSink { frame ->
+                if (!done.compareAndSet(false, true)) return@VideoSink
+                frame.retain()
+                val mirrorSnapshot = currentLens == CameraLens.FRONT && currentSource == StreamSource.CAMERA
+                mainHandler.post {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    try {
+                        track.removeSink(sink)
+                    } catch (_: Exception) {
+                    }
+                }
+                cameraExecutor.execute {
+                    val dataUrl = try {
+                        ImageCodec.encodeVideoFrameToDataUrl(frame, mirror = mirrorSnapshot)
+                    } finally {
+                        frame.release()
+                    }
+                    mainHandler.post { onResult(dataUrl) }
+                }
+            }
+            mainHandler.postDelayed(timeoutRunnable, 1800L)
+            track.addSink(sink)
+        }
     }
 
     fun stopAndRelease() {

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>PocketCam — Remote Live Viewer</title>
+  <title>PocketCam — Linked Devices &amp; Direct Chat</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
         <span class="brand-dot" id="statusDot"></span>
         <div>
           <h1 class="brand-title">PocketCam</h1>
-          <p class="brand-sub" id="connectionSubtitle">Remote WebRTC Monitor</p>
+          <p class="brand-sub" id="connectionSubtitle">Linked Devices &amp; Direct Chat</p>
         </div>
       </div>
       <div class="top-badges">
@@ -21,35 +21,34 @@
         <span class="pill" id="deviceBadge" hidden>Camera</span>
         <span class="pill" id="batteryBadge" hidden>--%</span>
         <span class="pill" id="viewersBadge" hidden>1 watching</span>
+        <button class="btn-ghost btn-sm" id="navChatsBtn" hidden>💬 Chats</button>
+        <button class="btn-ghost btn-sm" id="multiViewNavBtn">⊞ Grid View</button>
         <button class="btn-ghost btn-sm" id="saveCurrentRoomBtn" hidden>Save Room</button>
-        <button class="btn-ghost btn-sm" id="multiViewNavBtn">My Cameras Grid</button>
         <button class="btn-ghost btn-sm" id="signOutBtn" hidden>Sign Out</button>
         <button class="btn-ghost btn-sm" id="disconnectBtn" hidden>Back</button>
       </div>
     </header>
 
-    <main class="main-area">
-      <!-- Connect / Account Home Card -->
+    <main class="main-area" id="mainArea">
+      <!-- Signed-out Auth / Guest Connect Card -->
       <section class="card connect-card" id="connectCard">
         <div class="tab-bar">
-          <button type="button" class="tab-btn active" id="tabAccountBtn">My Account Cameras</button>
-          <button type="button" class="tab-btn" id="tabGuestBtn">Room ID &amp; PIN</button>
+          <button type="button" class="tab-btn active" id="tabAccountBtn">Linked Workspace</button>
+          <button type="button" class="tab-btn" id="tabGuestBtn">Guest Room &amp; PIN</button>
         </div>
 
-        <!-- Account Panel -->
+        <!-- Account Sign In / Register Panel -->
         <div id="accountPanel">
-          <!-- Auth Form -->
           <form id="authForm" class="stack">
             <div class="card-header compact">
-              <div class="icon-badge">
+              <div class="icon-badge ig-ring-badge">
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
-                  <circle cx="12" cy="7" r="4"></circle>
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
                 </svg>
               </div>
               <div>
-                <h2 id="authTitle">Sign In to Your Cameras</h2>
-                <p class="muted">See all phones logged into your account anytime.</p>
+                <h2 id="authTitle">Sign In to PocketCam</h2>
+                <p class="muted">Chat with linked phones, share snapshots &amp; open HD video.</p>
               </div>
             </div>
 
@@ -84,50 +83,6 @@
               Need an account? Create Account
             </button>
           </form>
-
-          <!-- Signed-in My Devices Panel -->
-          <div id="myDevicesPanel" hidden>
-            <div class="saved-rooms-header">
-              <div>
-                <h3 id="signedInHeading">My Permanent Cameras</h3>
-                <p class="muted small-note">Phones linked to this account appear here automatically.</p>
-              </div>
-              <div class="account-header-actions">
-                <button type="button" class="btn-ghost" id="generatePairBtn">
-                  + Pair Phone
-                </button>
-                <button type="button" class="btn-send" id="openAccountGridBtn">
-                  Grid View
-                </button>
-              </div>
-            </div>
-
-            <div class="pair-box" id="pairBox" hidden>
-              <div class="pair-box-head">
-                <strong>Enroll a Phone with 1 Tap</strong>
-                <button type="button" class="tile-btn" id="closePairBoxBtn" title="Close">✕</button>
-              </div>
-              <p class="muted small-note">
-                Scan this QR code in PocketCam on the phone, or enter the 6-digit pairing code.
-              </p>
-              <div class="pair-content">
-                <img id="pairQrImg" class="pair-qr" alt="Pairing QR Code" />
-                <div class="pair-meta">
-                  <div class="pair-code-pill" id="pairCodeDisplay">------</div>
-                  <div class="muted small-note" id="pairExpiryNote">Expires in 15:00</div>
-                  <div class="pair-actions">
-                    <button type="button" class="btn-send" id="copyPairLinkBtn">Copy Link</button>
-                    <button type="button" class="btn-ghost" id="refreshPairBtn">New Code</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="saved-rooms-list" id="accountDevicesList"></div>
-            <p class="muted small-note" id="noAccountDevicesNote" hidden>
-              No phones linked yet. Tap <strong>+ Pair Phone</strong> above and scan or enter the pairing code in PocketCam on your Android phone.
-            </p>
-          </div>
         </div>
 
         <!-- Guest Room ID & PIN Panel -->
@@ -175,7 +130,7 @@
             <div class="alert error" id="connectError" hidden></div>
 
             <button type="submit" class="btn-primary" id="connectBtn">
-              Watch Live Stream
+              Open Live Stream
             </button>
           </form>
 
@@ -191,7 +146,7 @@
         </div>
 
         <!-- Server Persistence & Custom TURN Relay Diagnostics -->
-        <div class="diag-section">
+        <div class="diag-section" id="sharedDiagSection">
           <div class="diag-bar" id="serverDiagnosticsBar" hidden></div>
           <details class="turn-settings" id="turnSettingsDetails">
             <summary>Network &amp; Custom TURN Relay (Fixes strict 4G/5G NAT)</summary>
@@ -219,7 +174,160 @@
         </div>
       </section>
 
-      <!-- Single Live Stream Stage -->
+      <!-- Signed-in Instagram DM + WhatsApp Linked Devices Workspace -->
+      <section class="dm-workspace" id="dmWorkspace" hidden>
+        <!-- Left Sidebar: Story Active Strip + Linked Device Threads -->
+        <aside class="dm-sidebar" id="dmSidebar">
+          <div class="dm-sidebar-head">
+            <div>
+              <h2 class="dm-owner-handle" id="signedInHeading">@workspace</h2>
+              <p class="muted small-note">Linked Devices &amp; Direct Chats</p>
+            </div>
+            <div class="dm-sidebar-actions">
+              <button type="button" class="btn-send btn-sm" id="generatePairBtn" title="Pair a phone with QR or 6-digit code">
+                + Pair
+              </button>
+              <button type="button" class="btn-ghost btn-sm" id="openAccountGridBtn" title="Open Multi-Camera Grid View">
+                ⊞ Grid
+              </button>
+              <button type="button" class="btn-ghost btn-sm" id="dmSettingsToggleBtn" title="Network &amp; Guest Room">
+                ⚙
+              </button>
+            </div>
+          </div>
+
+          <!-- WhatsApp-style QR / Code Enrollment Card -->
+          <div class="pair-box" id="pairBox" hidden>
+            <div class="pair-box-head">
+              <strong>Link a Phone (1-Tap QR / Code)</strong>
+              <button type="button" class="tile-btn" id="closePairBoxBtn" title="Close">✕</button>
+            </div>
+            <p class="muted small-note">
+              Scan this QR code in PocketCam on the phone, or enter the 6-digit code.
+            </p>
+            <div class="pair-content">
+              <img id="pairQrImg" class="pair-qr" alt="Pairing QR Code" />
+              <div class="pair-meta">
+                <div class="pair-code-pill" id="pairCodeDisplay">------</div>
+                <div class="muted small-note" id="pairExpiryNote">Expires in 15:00</div>
+                <div class="pair-actions">
+                  <button type="button" class="btn-send btn-sm" id="copyPairLinkBtn">Copy Link</button>
+                  <button type="button" class="btn-ghost btn-sm" id="refreshPairBtn">New Code</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Collapsible Diagnostics / Guest Access inside DM Sidebar -->
+          <div class="dm-settings-drawer" id="dmSettingsDrawer" hidden>
+            <div class="dm-drawer-head">
+              <strong>Network, TURN &amp; Guest Access</strong>
+              <button type="button" class="tile-btn" id="closeDmSettingsBtn">✕</button>
+            </div>
+            <div id="dmDrawerDiagMount"></div>
+            <button type="button" class="btn-ghost btn-sm full-w" id="openGuestFromDmBtn">
+              Open Guest Room ID &amp; PIN Connect
+            </button>
+          </div>
+
+          <!-- Instagram Active Devices Strip -->
+          <div class="dm-story-strip" id="dmStoryStrip" hidden></div>
+
+          <!-- Thread Filter -->
+          <div class="dm-search-wrap">
+            <input
+              id="dmSearchInput"
+              type="search"
+              placeholder="Search linked phones or Room ID..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+
+          <!-- Threads List -->
+          <div class="dm-threads-list" id="accountDevicesList"></div>
+          <div class="dm-no-devices" id="noAccountDevicesNote" hidden>
+            <p class="muted small-note">
+              No phones linked yet. Tap <strong>+ Pair</strong> above to generate a QR code and enroll your first phone.
+            </p>
+          </div>
+        </aside>
+
+        <!-- Right Pane: Active DM Conversation + Video Call Overlay -->
+        <section class="dm-thread-pane" id="dmThreadPane">
+          <div class="dm-empty-pane" id="dmEmptyPane">
+            <div class="dm-empty-circle">
+              <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+              </svg>
+            </div>
+            <h3>Your Linked Devices</h3>
+            <p class="muted">
+              Select any linked phone on the left to chat in real time, exchange camera snapshots, or open an HD live video session.
+            </p>
+            <button type="button" class="btn-primary btn-compact" id="dmEmptyPairBtn">+ Link Phone</button>
+          </div>
+
+          <div class="dm-active-pane" id="dmActivePane" hidden>
+            <!-- Thread Header -->
+            <header class="dm-thread-header">
+              <div class="dm-thread-identity">
+                <button type="button" class="tile-btn dm-mobile-back" id="dmMobileBackBtn" title="All Chats">←</button>
+                <div class="dm-avatar sm" id="dmHeaderAvatar">
+                  <span class="dm-avatar-initials" id="dmHeaderInitials">P</span>
+                  <span class="dm-presence-dot" id="dmHeaderPresenceDot"></span>
+                </div>
+                <div class="dm-header-meta">
+                  <strong id="dmThreadTitle">Device</strong>
+                  <span class="dm-thread-sub" id="dmThreadSub">Offline</span>
+                </div>
+              </div>
+              <div class="dm-thread-actions">
+                <button type="button" class="btn-send btn-sm" id="dmCallBtn">📹 Live Video</button>
+                <button type="button" class="btn-ghost btn-sm" id="dmAddGridBtn" title="View in Multi-Camera Grid">⊞ Grid</button>
+                <button type="button" class="tile-btn danger-hover" id="dmUnlinkBtn" title="Unlink phone from account">✕</button>
+              </div>
+            </header>
+
+            <!-- Split / Call Body -->
+            <div class="dm-conversation-body" id="dmConversationBody">
+              <!-- Live Video Call Stage Host (receives #viewerStage when active in DM) -->
+              <div class="dm-video-host" id="dmVideoHost" hidden>
+                <div class="dm-video-bar">
+                  <span class="dm-video-title" id="dmVideoCallStatus">Live Camera Session</span>
+                  <div class="dm-video-bar-actions">
+                    <button type="button" class="tile-btn" id="dmSnapToChatTopBtn" title="Send current frame to chat">📸 Snap → Chat</button>
+                    <button type="button" class="tile-btn" id="dmEndCallBtn" title="Close live video">End Video</button>
+                  </div>
+                </div>
+                <div id="dmViewerMount"></div>
+              </div>
+
+              <!-- Messages Timeline -->
+              <div class="dm-messages-scroll" id="dmMessagesScroll">
+                <div class="dm-messages-list" id="dmMessagesList"></div>
+              </div>
+            </div>
+
+            <!-- Composer Bar -->
+            <form class="dm-composer" id="dmComposerForm">
+              <input id="dmPhotoInput" type="file" accept="image/*" hidden />
+              <button type="button" class="dm-icon-btn" id="dmPhotoBtn" title="Send Photo">🖼</button>
+              <button type="button" class="dm-icon-btn" id="dmLiveSnapBtn" title="Capture Live Frame to Chat" hidden>📸</button>
+              <input
+                id="dmMessageInput"
+                type="text"
+                placeholder="Message..."
+                autocomplete="off"
+                maxlength="2000"
+              />
+              <button type="submit" class="btn-send dm-send-btn" id="dmSendBtn">Send</button>
+            </form>
+          </div>
+        </section>
+      </section>
+
+      <!-- Single Live Stream Stage (mounted in mainArea for Guest links OR in #dmViewerMount for DM Video Calls) -->
       <section class="viewer-stage" id="viewerStage" hidden>
         <div class="video-frame" id="videoFrame">
           <video id="remoteVideo" autoplay playsinline muted></video>
@@ -375,7 +483,7 @@
       <section class="multi-stage" id="multiStage" hidden>
         <div class="multi-toolbar">
           <div class="multi-toolbar-left">
-            <h2 id="multiTitle">My Cameras Grid</h2>
+            <h2 id="multiTitle">Linked Cameras Grid</h2>
             <span class="pill" id="multiCountBadge">0 rooms</span>
             <select id="gridQualitySelect" class="quality-select compact" title="Set quality across all live cameras in grid">
               <option value="">Set All Quality...</option>
@@ -390,17 +498,31 @@
             <input id="multiRoomInput" type="text" placeholder="Add Room ID (e.g. cam-abc123)" autocomplete="off" required />
             <input id="multiPinInput" type="password" inputmode="numeric" placeholder="PIN" autocomplete="off" />
             <button type="submit" class="btn-send">+ Add Guest Room</button>
-            <button type="button" class="btn-ghost" id="multiBackBtn">Home</button>
+            <button type="button" class="btn-ghost" id="multiBackBtn">Back to Chats</button>
           </form>
         </div>
 
         <div class="multi-empty" id="multiEmptyState" hidden>
-          <p>No cameras connected yet. Sign into the same account on your Android phone(s) and start streaming, or add a Room ID above.</p>
+          <p>No cameras connected yet. Link a phone via QR/Code from Chats or add a Guest Room ID above.</p>
         </div>
 
         <div class="multi-grid" id="multiGrid"></div>
       </section>
     </main>
+  </div>
+
+  <!-- Snapshot Lightbox Modal -->
+  <div class="lightbox" id="imageLightbox" hidden>
+    <div class="lightbox-card">
+      <div class="lightbox-head">
+        <span id="lightboxCaption">Snapshot</span>
+        <div class="lightbox-actions">
+          <a class="btn-send btn-sm" id="lightboxDownloadLink" download="pocketcam-snapshot.jpg">Download</a>
+          <button type="button" class="tile-btn" id="lightboxCloseBtn">✕</button>
+        </div>
+      </div>
+      <img id="lightboxImg" alt="Chat Snapshot" />
+    </div>
   </div>
 
   <script src="/viewer.js"></script>

@@ -79,12 +79,14 @@
   const STORAGE_CUSTOM_TURN = 'pocketcam_custom_turn_v1';
 
   const els = {
+    mainArea: document.getElementById('mainArea'),
     statusDot: document.getElementById('statusDot'),
     connectionSubtitle: document.getElementById('connectionSubtitle'),
     accountBadge: document.getElementById('accountBadge'),
     deviceBadge: document.getElementById('deviceBadge'),
     batteryBadge: document.getElementById('batteryBadge'),
     viewersBadge: document.getElementById('viewersBadge'),
+    navChatsBtn: document.getElementById('navChatsBtn'),
     saveCurrentRoomBtn: document.getElementById('saveCurrentRoomBtn'),
     multiViewNavBtn: document.getElementById('multiViewNavBtn'),
     signOutBtn: document.getElementById('signOutBtn'),
@@ -95,6 +97,7 @@
     tabGuestBtn: document.getElementById('tabGuestBtn'),
     accountPanel: document.getElementById('accountPanel'),
     guestPanel: document.getElementById('guestPanel'),
+    sharedDiagSection: document.getElementById('sharedDiagSection'),
 
     authForm: document.getElementById('authForm'),
     authTitle: document.getElementById('authTitle'),
@@ -104,10 +107,19 @@
     authSubmitBtn: document.getElementById('authSubmitBtn'),
     authModeToggleBtn: document.getElementById('authModeToggleBtn'),
 
-    myDevicesPanel: document.getElementById('myDevicesPanel'),
+    dmWorkspace: document.getElementById('dmWorkspace'),
+    dmSidebar: document.getElementById('dmSidebar'),
     signedInHeading: document.getElementById('signedInHeading'),
     generatePairBtn: document.getElementById('generatePairBtn'),
     openAccountGridBtn: document.getElementById('openAccountGridBtn'),
+    dmSettingsToggleBtn: document.getElementById('dmSettingsToggleBtn'),
+    dmSettingsDrawer: document.getElementById('dmSettingsDrawer'),
+    closeDmSettingsBtn: document.getElementById('closeDmSettingsBtn'),
+    dmDrawerDiagMount: document.getElementById('dmDrawerDiagMount'),
+    openGuestFromDmBtn: document.getElementById('openGuestFromDmBtn'),
+    dmStoryStrip: document.getElementById('dmStoryStrip'),
+    dmSearchInput: document.getElementById('dmSearchInput'),
+
     pairBox: document.getElementById('pairBox'),
     closePairBoxBtn: document.getElementById('closePairBoxBtn'),
     pairQrImg: document.getElementById('pairQrImg'),
@@ -117,6 +129,39 @@
     refreshPairBtn: document.getElementById('refreshPairBtn'),
     accountDevicesList: document.getElementById('accountDevicesList'),
     noAccountDevicesNote: document.getElementById('noAccountDevicesNote'),
+
+    dmThreadPane: document.getElementById('dmThreadPane'),
+    dmEmptyPane: document.getElementById('dmEmptyPane'),
+    dmEmptyPairBtn: document.getElementById('dmEmptyPairBtn'),
+    dmActivePane: document.getElementById('dmActivePane'),
+    dmMobileBackBtn: document.getElementById('dmMobileBackBtn'),
+    dmHeaderAvatar: document.getElementById('dmHeaderAvatar'),
+    dmHeaderInitials: document.getElementById('dmHeaderInitials'),
+    dmHeaderPresenceDot: document.getElementById('dmHeaderPresenceDot'),
+    dmThreadTitle: document.getElementById('dmThreadTitle'),
+    dmThreadSub: document.getElementById('dmThreadSub'),
+    dmCallBtn: document.getElementById('dmCallBtn'),
+    dmAddGridBtn: document.getElementById('dmAddGridBtn'),
+    dmUnlinkBtn: document.getElementById('dmUnlinkBtn'),
+    dmVideoHost: document.getElementById('dmVideoHost'),
+    dmVideoCallStatus: document.getElementById('dmVideoCallStatus'),
+    dmSnapToChatTopBtn: document.getElementById('dmSnapToChatTopBtn'),
+    dmEndCallBtn: document.getElementById('dmEndCallBtn'),
+    dmViewerMount: document.getElementById('dmViewerMount'),
+    dmMessagesScroll: document.getElementById('dmMessagesScroll'),
+    dmMessagesList: document.getElementById('dmMessagesList'),
+    dmComposerForm: document.getElementById('dmComposerForm'),
+    dmPhotoInput: document.getElementById('dmPhotoInput'),
+    dmPhotoBtn: document.getElementById('dmPhotoBtn'),
+    dmLiveSnapBtn: document.getElementById('dmLiveSnapBtn'),
+    dmMessageInput: document.getElementById('dmMessageInput'),
+    dmSendBtn: document.getElementById('dmSendBtn'),
+
+    imageLightbox: document.getElementById('imageLightbox'),
+    lightboxCaption: document.getElementById('lightboxCaption'),
+    lightboxDownloadLink: document.getElementById('lightboxDownloadLink'),
+    lightboxCloseBtn: document.getElementById('lightboxCloseBtn'),
+    lightboxImg: document.getElementById('lightboxImg'),
 
     connectForm: document.getElementById('connectForm'),
     roomInput: document.getElementById('roomInput'),
@@ -216,6 +261,13 @@
   let activePairUrl = '';
   let activePairExpiresAt = 0;
   let pairCountdownTimer = null;
+
+  // --- Instagram DM & Linked Devices State ---
+  let selectedChatDeviceId = '';
+  let activeVideoDeviceId = '';
+  let dmSearchQuery = '';
+  const chatMessagesByDevice = new Map();
+  const unreadDeviceIds = new Set();
 
   // --- Local Guest Saved Rooms Storage ---
   function loadSavedRooms() {
@@ -1132,20 +1184,164 @@
     els.connectError.textContent = '';
   }
 
+  function deviceInitials(name) {
+    const clean = String(name || 'P').trim();
+    if (!clean) return 'P';
+    const words = clean.split(/\s+/).filter(Boolean);
+    if (words.length >= 2) {
+      return (words[0][0] + words[1][0]).toUpperCase();
+    }
+    return clean.slice(0, 2).toUpperCase();
+  }
+
+  function formatShortTime(ts) {
+    if (!ts) return '';
+    try {
+      return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } catch {
+      return '';
+    }
+  }
+
+  function mountDiagInto(targetContainer) {
+    if (!els.sharedDiagSection || !targetContainer) return;
+    if (els.sharedDiagSection.parentElement !== targetContainer) {
+      targetContainer.appendChild(els.sharedDiagSection);
+    }
+  }
+
+  function mountViewerStageInDm(deviceId) {
+    activeVideoDeviceId = deviceId || '';
+    if (els.viewerStage && els.dmViewerMount && els.viewerStage.parentElement !== els.dmViewerMount) {
+      els.dmViewerMount.appendChild(els.viewerStage);
+    }
+    if (els.dmVideoHost) els.dmVideoHost.hidden = false;
+    if (els.dmLiveSnapBtn) els.dmLiveSnapBtn.hidden = false;
+    refreshActiveDmHeader();
+  }
+
+  function mountViewerStageStandalone() {
+    activeVideoDeviceId = '';
+    if (els.viewerStage && els.mainArea && els.viewerStage.parentElement !== els.mainArea) {
+      els.mainArea.insertBefore(els.viewerStage, els.multiStage || null);
+    }
+    if (els.dmVideoHost) els.dmVideoHost.hidden = true;
+    if (els.dmLiveSnapBtn) els.dmLiveSnapBtn.hidden = true;
+    refreshActiveDmHeader();
+  }
+
+  function stopDmVideoCall() {
+    if (!activeVideoDeviceId) return;
+    stopRecording();
+    updateTalkbackUI(false);
+    stopSingleClient();
+    els.viewerStage.hidden = true;
+    mountViewerStageStandalone();
+    setStatus(authToken ? 'live' : '', authUser ? `@${authUser.username}` : 'Linked Devices & Direct Chat');
+  }
+
+  function openLightbox(imageUrl, captionText) {
+    if (!els.imageLightbox || !imageUrl) return;
+    els.lightboxImg.src = imageUrl;
+    els.lightboxCaption.textContent = captionText || 'Snapshot';
+    if (els.lightboxDownloadLink) {
+      els.lightboxDownloadLink.href = imageUrl;
+      els.lightboxDownloadLink.download = `pocketcam-chat-${Date.now()}.jpg`;
+    }
+    els.imageLightbox.hidden = false;
+  }
+
+  function closeLightbox() {
+    if (els.imageLightbox) {
+      els.imageLightbox.hidden = true;
+      els.lightboxImg.src = '';
+    }
+  }
+
+  function captureVideoFrameJpeg(videoEl, deg, mirrored = false) {
+    if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) return null;
+    const rot = ((deg % 360) + 360) % 360;
+    const swap = rot === 90 || rot === 270;
+    const rawW = swap ? videoEl.videoHeight : videoEl.videoWidth;
+    const rawH = swap ? videoEl.videoWidth : videoEl.videoHeight;
+    const maxDim = 720;
+    const scale = Math.min(1, maxDim / Math.max(rawW, rawH));
+    const outW = Math.max(2, Math.round(rawW * scale));
+    const outH = Math.max(2, Math.round(rawH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    ctx.translate(outW / 2, outH / 2);
+    ctx.rotate((rot * Math.PI) / 180);
+    if (mirrored) ctx.scale(-1, 1);
+    const drawW = swap ? outH : outW;
+    const drawH = swap ? outW : outH;
+    ctx.drawImage(videoEl, -drawW / 2, -drawH / 2, drawW, drawH);
+    return canvas.toDataURL('image/jpeg', 0.8);
+  }
+
+  function compressImageFileJpeg(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error('Could not read file.'));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error('Invalid image file.'));
+        img.onload = () => {
+          const maxDim = 720;
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const w = Math.max(2, Math.round((img.width || 1) * scale));
+          const h = Math.max(2, Math.round((img.height || 1) * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL('image/jpeg', 0.8));
+        };
+        img.src = String(reader.result || '');
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
   function updateAuthUI() {
     const loggedIn = Boolean(authToken && authUser);
     els.accountBadge.hidden = !loggedIn;
     els.signOutBtn.hidden = !loggedIn;
+    els.navChatsBtn.hidden = !loggedIn;
+
     if (loggedIn) {
-      els.accountBadge.textContent = `👤 ${authUser.username}`;
-      els.signedInHeading.textContent = `${authUser.username}'s Permanent Cameras`;
+      els.accountBadge.textContent = `@${authUser.username}`;
+      els.signedInHeading.textContent = `@${authUser.username}`;
       els.authForm.hidden = true;
-      els.myDevicesPanel.hidden = false;
+      mountDiagInto(els.dmDrawerDiagMount);
+      const guestVisible = !els.connectCard.hidden && !els.guestPanel.hidden;
+      const standaloneWatch = !els.viewerStage.hidden && !activeVideoDeviceId;
+      const gridVisible = !els.multiStage.hidden;
+      if (!guestVisible && !standaloneWatch && !gridVisible) {
+        els.connectCard.hidden = true;
+        els.dmWorkspace.hidden = false;
+      }
+      renderStoryStrip();
       renderAccountDevicesList();
+      refreshActiveDmHeader();
     } else {
       els.authForm.hidden = false;
-      els.myDevicesPanel.hidden = true;
+      els.dmWorkspace.hidden = true;
+      mountDiagInto(els.connectCard);
       accountDevices = [];
+      selectedChatDeviceId = '';
+      activeVideoDeviceId = '';
+      chatMessagesByDevice.clear();
+      unreadDeviceIds.clear();
+      els.dmEmptyPane.hidden = false;
+      els.dmActivePane.hidden = true;
+      if (els.viewerStage.hidden && els.multiStage.hidden) {
+        els.connectCard.hidden = false;
+      }
     }
   }
 
@@ -1235,6 +1431,27 @@
     }
   }
 
+  function appendChatMessageLocal(message) {
+    if (!message || !message.deviceId) return;
+    const list = chatMessagesByDevice.get(message.deviceId) || [];
+    if (!list.some((m) => m.id === message.id)) {
+      list.push(message);
+      if (list.length > 100) list.splice(0, list.length - 100);
+      chatMessagesByDevice.set(message.deviceId, list);
+    }
+    const dev = accountDevices.find((d) => d.deviceId === message.deviceId);
+    if (dev) {
+      dev.lastMessage = {
+        id: message.id,
+        senderRole: message.senderRole,
+        senderName: message.senderName,
+        kind: message.kind,
+        text: message.text,
+        createdAt: message.createdAt,
+      };
+    }
+  }
+
   function connectDashboardSocket() {
     disconnectDashboardSocket();
     if (!authToken) return;
@@ -1244,6 +1461,9 @@
 
     dashWs.onopen = () => {
       dashWs.send(JSON.stringify({ type: 'subscribe_dashboard', authToken }));
+      if (selectedChatDeviceId) {
+        dashWs.send(JSON.stringify({ type: 'fetch_chat', deviceId: selectedChatDeviceId }));
+      }
       dashPingTimer = setInterval(() => {
         if (dashWs && dashWs.readyState === WebSocket.OPEN) {
           dashWs.send(JSON.stringify({ type: 'ping' }));
@@ -1263,8 +1483,39 @@
           pairCountdownTimer = null;
           els.pairExpiryNote.textContent = 'Device enrolled ✓ — Tap New Code to pair another phone.';
         }
+        if (selectedChatDeviceId && !accountDevices.some((d) => d.deviceId === selectedChatDeviceId)) {
+          if (activeVideoDeviceId === selectedChatDeviceId) {
+            stopDmVideoCall();
+          }
+          selectedChatDeviceId = '';
+          els.dmWorkspace?.classList.remove('mobile-thread-open');
+          els.dmActivePane.hidden = true;
+          els.dmEmptyPane.hidden = false;
+        }
+        renderStoryStrip();
         renderAccountDevicesList();
+        refreshActiveDmHeader();
         syncAccountGridTiles();
+      } else if (msg.type === 'chat_history') {
+        if (msg.deviceId && Array.isArray(msg.messages)) {
+          chatMessagesByDevice.set(msg.deviceId, msg.messages);
+          if (msg.deviceId === selectedChatDeviceId) {
+            renderActiveDmMessages();
+          }
+        }
+      } else if (msg.type === 'chat_message' || msg.type === 'chat_sent') {
+        const message = msg.message;
+        if (!message) return;
+        appendChatMessageLocal(message);
+        if (message.deviceId === selectedChatDeviceId) {
+          renderActiveDmMessages();
+        } else if (message.senderRole === 'device') {
+          unreadDeviceIds.add(message.deviceId);
+        }
+        renderStoryStrip();
+        renderAccountDevicesList();
+      } else if (msg.type === 'chat_error') {
+        if (msg.message) alert(msg.message);
       } else if (msg.type === 'dashboard_auth_error') {
         setAuthSession('', null);
       }
@@ -1300,64 +1551,332 @@
     }
   }
 
+  function renderStoryStrip() {
+    if (!els.dmStoryStrip) return;
+    els.dmStoryStrip.innerHTML = '';
+    if (accountDevices.length === 0) {
+      els.dmStoryStrip.hidden = true;
+      return;
+    }
+    els.dmStoryStrip.hidden = false;
+    const sorted = [...accountDevices].sort((a, b) => Number(b.online) - Number(a.online));
+    for (const dev of sorted) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `dm-story-chip ${dev.online ? 'online' : ''} ${
+        dev.deviceId === selectedChatDeviceId ? 'active' : ''
+      }`;
+      btn.title = `${dev.deviceName} (${dev.roomId})`;
+
+      const avatar = document.createElement('div');
+      avatar.className = `dm-avatar ${dev.online ? 'online' : ''}`;
+      const initials = document.createElement('span');
+      initials.className = 'dm-avatar-initials';
+      initials.textContent = deviceInitials(dev.deviceName);
+      const dot = document.createElement('span');
+      dot.className = `dm-presence-dot ${dev.online ? 'online' : ''}`;
+      avatar.append(initials, dot);
+
+      const label = document.createElement('span');
+      label.className = 'dm-story-name';
+      label.textContent = dev.deviceName || dev.roomId;
+
+      btn.append(avatar, label);
+      btn.addEventListener('click', () => openDmThread(dev.deviceId, false));
+      els.dmStoryStrip.appendChild(btn);
+    }
+  }
+
+  function formatLastMessagePreview(dev) {
+    const lm = dev.lastMessage;
+    if (lm) {
+      const prefix = lm.senderRole === 'owner' ? 'You: ' : '';
+      if (lm.kind === 'snapshot') {
+        return lm.text ? `${prefix}📸 ${lm.text}` : `${prefix}📸 Snapshot`;
+      }
+      return `${prefix}${lm.text}`;
+    }
+    if (dev.online) {
+      const mode = dev.source === 'screen' ? 'Screen Share Ready' : dev.lens === 'front' ? 'Front Cam Live' : 'Back Cam Live';
+      return `${dev.roomId} • ${mode}`;
+    }
+    return `${dev.roomId} • Seen ${formatLastSeen(dev.lastSeenAt)}`;
+  }
+
   function renderAccountDevicesList() {
     els.accountDevicesList.innerHTML = '';
     els.noAccountDevicesNote.hidden = accountDevices.length > 0;
     els.openAccountGridBtn.disabled = accountDevices.length === 0;
 
-    for (const dev of accountDevices) {
+    const q = dmSearchQuery.trim().toLowerCase();
+    const filtered = accountDevices.filter((d) => {
+      if (!q) return true;
+      return (
+        String(d.deviceName || '').toLowerCase().includes(q) ||
+        String(d.roomId || '').toLowerCase().includes(q)
+      );
+    });
+
+    for (const dev of filtered) {
       const item = document.createElement('div');
-      item.className = 'saved-room-item';
+      item.className = `dm-thread-item ${dev.deviceId === selectedChatDeviceId ? 'active' : ''}`;
 
-      const meta = document.createElement('div');
-      meta.className = 'saved-room-meta';
+      const avatar = document.createElement('div');
+      avatar.className = `dm-avatar sm ${dev.online ? 'online' : ''}`;
+      const initials = document.createElement('span');
+      initials.className = 'dm-avatar-initials';
+      initials.textContent = deviceInitials(dev.deviceName);
+      const dot = document.createElement('span');
+      dot.className = `dm-presence-dot ${dev.online ? 'online' : ''}`;
+      avatar.append(initials, dot);
 
-      const title = document.createElement('div');
-      title.className = 'saved-room-name';
-      const badge = document.createElement('span');
-      badge.className = `status-tag ${dev.online ? 'online' : 'offline'}`;
-      badge.textContent = dev.online ? 'ONLINE' : 'OFFLINE';
-      title.append(badge, document.createTextNode(dev.deviceName || dev.roomId));
+      const mid = document.createElement('div');
+      mid.className = 'dm-thread-mid';
 
-      const sub = document.createElement('div');
-      sub.className = 'saved-room-id';
-      if (dev.online) {
-        const bat = dev.batteryLevel >= 0 ? ` • ${dev.isCharging ? '⚡' : '🔋'}${dev.batteryLevel}%` : '';
-        const mode = dev.source === 'screen' ? 'Screen Share' : dev.lens === 'front' ? 'Front Cam' : 'Back Cam';
-        sub.textContent = `${dev.roomId} • ${mode}${bat}`;
-      } else {
-        sub.textContent = `${dev.roomId} • Last seen ${formatLastSeen(dev.lastSeenAt)}`;
+      const top = document.createElement('div');
+      top.className = 'dm-thread-top';
+      const title = document.createElement('span');
+      title.className = 'dm-thread-title';
+      title.textContent = dev.deviceName || dev.roomId;
+      const time = document.createElement('span');
+      time.className = 'dm-thread-time';
+      time.textContent = dev.lastMessage?.createdAt
+        ? formatShortTime(dev.lastMessage.createdAt)
+        : dev.online
+          ? 'Live'
+          : formatLastSeen(dev.lastSeenAt);
+      top.append(title, time);
+
+      const metaRow = document.createElement('div');
+      metaRow.className = 'dm-thread-meta-row';
+      const preview = document.createElement('div');
+      const isUnread = unreadDeviceIds.has(dev.deviceId);
+      preview.className = `dm-thread-preview ${isUnread ? 'unread' : ''}`;
+      preview.textContent = formatLastMessagePreview(dev);
+      metaRow.appendChild(preview);
+      if (isUnread) {
+        const udot = document.createElement('span');
+        udot.className = 'dm-unread-dot';
+        metaRow.appendChild(udot);
       }
-      meta.append(title, sub);
 
-      const actions = document.createElement('div');
-      actions.className = 'saved-room-actions';
+      mid.append(top, metaRow);
 
-      const watchBtn = document.createElement('button');
-      watchBtn.type = 'button';
-      watchBtn.className = 'tile-btn';
-      watchBtn.textContent = 'Watch';
-      watchBtn.disabled = !dev.online;
-      watchBtn.addEventListener('click', () => {
-        connectToRoom(dev.roomId, '', dev.deviceName, true);
+      const quick = document.createElement('div');
+      quick.className = 'dm-thread-quick';
+
+      const callBtn = document.createElement('button');
+      callBtn.type = 'button';
+      callBtn.className = 'tile-btn';
+      callBtn.textContent = '📹';
+      callBtn.title = dev.online ? 'Open live video in chat' : 'Camera is offline';
+      callBtn.disabled = !dev.online;
+      callBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openDmThread(dev.deviceId, true);
       });
 
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
-      delBtn.className = 'tile-btn';
+      delBtn.className = 'tile-btn danger-hover';
       delBtn.textContent = '✕';
-      delBtn.title = 'Remove device from account';
-      delBtn.addEventListener('click', async () => {
-        if (!confirm(`Remove "${dev.deviceName}" from your account?`)) return;
+      delBtn.title = 'Unlink device from account';
+      delBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!confirm(`Unlink "${dev.deviceName}" from your account?`)) return;
         await fetch(`/api/devices/${encodeURIComponent(dev.deviceId)}`, {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${authToken}` },
         }).catch(() => {});
       });
 
-      actions.append(watchBtn, delBtn);
-      item.append(meta, actions);
+      quick.append(callBtn, delBtn);
+      item.append(avatar, mid, quick);
+      item.addEventListener('click', () => openDmThread(dev.deviceId, false));
       els.accountDevicesList.appendChild(item);
+    }
+  }
+
+  function refreshActiveDmHeader() {
+    if (!selectedChatDeviceId) return;
+    const dev = accountDevices.find((d) => d.deviceId === selectedChatDeviceId);
+    if (!dev) return;
+
+    els.dmHeaderInitials.textContent = deviceInitials(dev.deviceName);
+    els.dmHeaderAvatar.classList.toggle('online', Boolean(dev.online));
+    els.dmHeaderPresenceDot.classList.toggle('online', Boolean(dev.online));
+    els.dmThreadTitle.textContent = dev.deviceName || dev.roomId;
+
+    if (dev.online) {
+      const bat = dev.batteryLevel >= 0 ? ` • ${dev.isCharging ? '⚡' : '🔋'}${dev.batteryLevel}%` : '';
+      const mode = dev.source === 'screen' ? 'Screen Share' : dev.lens === 'front' ? 'Front Cam' : 'Back Cam';
+      els.dmThreadSub.textContent = `Online • ${dev.roomId} • ${mode}${bat}`;
+    } else {
+      els.dmThreadSub.textContent = `Offline • ${dev.roomId} • Last seen ${formatLastSeen(dev.lastSeenAt)}`;
+    }
+
+    const isInVideoCall = activeVideoDeviceId === dev.deviceId && !els.viewerStage.hidden;
+    els.dmCallBtn.textContent = isInVideoCall ? '⏹ End Video' : '📹 Live Video';
+    els.dmCallBtn.disabled = !isInVideoCall && !dev.online;
+    els.dmMessageInput.placeholder = `Message ${dev.deviceName || dev.roomId}...`;
+  }
+
+  function renderActiveDmMessages() {
+    if (!els.dmMessagesList) return;
+    els.dmMessagesList.innerHTML = '';
+    const dev = accountDevices.find((d) => d.deviceId === selectedChatDeviceId);
+    const messages = chatMessagesByDevice.get(selectedChatDeviceId) || [];
+
+    const intro = document.createElement('div');
+    intro.className = 'dm-thread-intro';
+    intro.textContent = dev
+      ? `Linked device "${dev.deviceName}" • Unique ID ${dev.roomId}. Messages, snapshots & live video stay inside this device thread.`
+      : 'Messages, snapshots & live video stay inside this device thread.';
+    els.dmMessagesList.appendChild(intro);
+
+    for (const msg of messages) {
+      const row = document.createElement('div');
+      row.className = `dm-msg-row ${msg.senderRole === 'owner' ? 'outgoing' : 'incoming'}`;
+
+      const bubble = document.createElement('div');
+      const hasImage = msg.kind === 'snapshot' && msg.imageDataUrl;
+      bubble.className = `dm-bubble ${hasImage ? 'has-image' : ''}`;
+
+      if (hasImage) {
+        const img = document.createElement('img');
+        img.className = 'dm-bubble-img';
+        img.src = msg.imageDataUrl;
+        img.alt = msg.text || 'Camera snapshot';
+        img.addEventListener('click', () => {
+          openLightbox(
+            msg.imageDataUrl,
+            `${msg.senderName || 'Device'} • ${formatShortTime(msg.createdAt)}`
+          );
+        });
+        bubble.appendChild(img);
+        if (msg.text) {
+          const cap = document.createElement('div');
+          cap.className = 'dm-bubble-caption';
+          cap.textContent = msg.text;
+          bubble.appendChild(cap);
+        }
+      } else {
+        bubble.textContent = msg.text || '';
+      }
+
+      const meta = document.createElement('div');
+      meta.className = 'dm-msg-time';
+      meta.textContent = `${msg.senderRole === 'owner' ? 'You' : msg.senderName || 'Device'} • ${formatShortTime(
+        msg.createdAt
+      )}`;
+
+      row.append(bubble, meta);
+      els.dmMessagesList.appendChild(row);
+    }
+
+    if (els.dmMessagesScroll) {
+      els.dmMessagesScroll.scrollTop = els.dmMessagesScroll.scrollHeight;
+    }
+  }
+
+  async function fetchChatHistory(deviceId) {
+    if (!deviceId || !authToken) return;
+    if (dashWs && dashWs.readyState === WebSocket.OPEN) {
+      dashWs.send(JSON.stringify({ type: 'fetch_chat', deviceId }));
+      return;
+    }
+    try {
+      const res = await fetch(`/api/chat/${encodeURIComponent(deviceId)}`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.messages)) {
+        chatMessagesByDevice.set(deviceId, data.messages);
+        if (deviceId === selectedChatDeviceId) {
+          renderActiveDmMessages();
+        }
+      }
+    } catch {}
+  }
+
+  function openDmThread(deviceId, startVideo = false) {
+    const dev = accountDevices.find((d) => d.deviceId === deviceId);
+    if (!dev) return;
+
+    if (activeVideoDeviceId && activeVideoDeviceId !== deviceId) {
+      stopDmVideoCall();
+    }
+
+    selectedChatDeviceId = deviceId;
+    unreadDeviceIds.delete(deviceId);
+    els.connectCard.hidden = true;
+    els.multiStage.hidden = true;
+    els.dmWorkspace.hidden = false;
+    els.dmWorkspace.classList.add('mobile-thread-open');
+    els.dmEmptyPane.hidden = true;
+    els.dmActivePane.hidden = false;
+
+    renderStoryStrip();
+    renderAccountDevicesList();
+    refreshActiveDmHeader();
+    renderActiveDmMessages();
+    fetchChatHistory(deviceId);
+
+    if (startVideo && dev.online) {
+      startDmVideoForDevice(dev);
+    }
+  }
+
+  function startDmVideoForDevice(dev) {
+    if (!dev) return;
+    mountViewerStageInDm(dev.deviceId);
+    if (els.dmVideoCallStatus) {
+      els.dmVideoCallStatus.textContent = `Live Video • ${dev.deviceName} (${dev.roomId})`;
+    }
+    connectToRoom(dev.roomId, '', dev.deviceName, true, dev.deviceId);
+  }
+
+  async function sendDmPayload({ kind, text, imageDataUrl }) {
+    const targetDeviceId = selectedChatDeviceId;
+    if (!targetDeviceId || !authToken) return false;
+
+    if (dashWs && dashWs.readyState === WebSocket.OPEN) {
+      dashWs.send(
+        JSON.stringify({
+          type: 'send_chat',
+          deviceId: targetDeviceId,
+          kind,
+          text: text || '',
+          imageDataUrl: imageDataUrl || '',
+        })
+      );
+      return true;
+    }
+
+    try {
+      const res = await fetch(`/api/chat/${encodeURIComponent(targetDeviceId)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ kind, text: text || '', imageDataUrl: imageDataUrl || '' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(data.error || 'Failed to send message.');
+        return false;
+      }
+      if (data.message) {
+        appendChatMessageLocal(data.message);
+        renderActiveDmMessages();
+        renderAccountDevicesList();
+      }
+      return true;
+    } catch {
+      alert('Network error sending message.');
+      return false;
     }
   }
 
@@ -1496,6 +2015,7 @@
     updateTalkbackUI(false);
     stopSingleClient();
     stopAllGridTiles();
+    mountViewerStageStandalone();
     videoMirrored = false;
     cameraState.source = 'camera';
     cameraState.remoteControlEnabled = false;
@@ -1506,7 +2026,22 @@
     els.videoFrame.style.aspectRatio = '';
     els.viewerStage.hidden = true;
     els.multiStage.hidden = true;
-    els.connectCard.hidden = false;
+
+    const loggedIn = Boolean(authToken && authUser);
+    if (loggedIn) {
+      els.connectCard.hidden = true;
+      els.dmWorkspace.hidden = false;
+      els.navChatsBtn.hidden = false;
+      mountDiagInto(els.dmDrawerDiagMount);
+      setStatus('live', `@${authUser.username}`);
+    } else {
+      els.dmWorkspace.hidden = true;
+      els.connectCard.hidden = false;
+      els.navChatsBtn.hidden = true;
+      mountDiagInto(els.connectCard);
+      setStatus('', 'Linked Devices & Direct Chat');
+    }
+
     els.disconnectBtn.hidden = true;
     els.saveCurrentRoomBtn.hidden = true;
     els.multiViewNavBtn.hidden = false;
@@ -1519,17 +2054,24 @@
     els.qualityStatsInline.textContent = 'Tap video to focus';
     els.singleReconnectBtn.hidden = true;
     els.connectBtn.disabled = false;
-    setStatus('', 'Remote WebRTC Monitor');
     renderSavedRoomsList();
+    renderStoryStrip();
     renderAccountDevicesList();
+    refreshActiveDmHeader();
   }
 
-  function connectToRoom(roomId, pin, label = '', useAccountToken = false) {
+  function connectToRoom(roomId, pin, label = '', useAccountToken = false, dmDeviceId = '') {
     clearError();
     stopRecording();
     updateTalkbackUI(false);
     stopSingleClient();
     stopAllGridTiles();
+
+    if (dmDeviceId) {
+      mountViewerStageInDm(dmDeviceId);
+    } else {
+      mountViewerStageStandalone();
+    }
 
     currentRoomId = roomId.trim();
     currentPin = (pin || '').trim();
@@ -1547,28 +2089,46 @@
       roomId: currentRoomId,
       pin: currentPin,
       useAccountToken: currentUsesAccount,
-      autoRetryOffline: false,
+      autoRetryOffline: Boolean(dmDeviceId),
       videoEl: els.remoteVideo,
       onAuthError: (msg) => {
         stopSingleClient();
         els.connectBtn.disabled = false;
         setStatus('error', 'PIN required');
-        switchHomeTab('guest');
-        showError(msg);
-        els.pinInput.focus();
+        if (activeVideoDeviceId) {
+          stopDmVideoCall();
+          alert(msg);
+        } else {
+          switchHomeTab('guest');
+          showError(msg);
+          els.pinInput.focus();
+        }
       },
       onRoomError: (msg) => {
         stopSingleClient();
         els.connectBtn.disabled = false;
         setStatus('error', 'Camera offline');
-        showError(msg);
+        if (activeVideoDeviceId) {
+          els.viewerStage.hidden = true;
+          mountViewerStageStandalone();
+          alert(msg);
+        } else {
+          showError(msg);
+        }
       },
       onJoined: (msg) => {
         videoRotation = getRoomRotation(currentRoomId);
         els.connectCard.hidden = true;
         els.multiStage.hidden = true;
+        if (activeVideoDeviceId) {
+          els.dmWorkspace.hidden = false;
+          els.dmVideoHost.hidden = false;
+          els.disconnectBtn.hidden = true;
+        } else {
+          els.dmWorkspace.hidden = true;
+          els.disconnectBtn.hidden = false;
+        }
         els.viewerStage.hidden = false;
-        els.disconnectBtn.hidden = false;
         els.saveCurrentRoomBtn.hidden = currentUsesAccount;
         els.multiViewNavBtn.hidden = false;
         els.deviceBadge.hidden = false;
@@ -1582,6 +2142,7 @@
         setStatus('connecting', 'Negotiating WebRTC...');
         applyVideoRotation();
         updateSpeakerUI();
+        refreshActiveDmHeader();
       },
       onLive: () => {
         els.waitingBanner.hidden = true;
@@ -1589,7 +2150,11 @@
         els.liveChip.classList.add('is-live');
         els.liveLabel.textContent = 'LIVE';
         setStatus('live', `Live • ${currentLabel || currentRoomId}`);
+        if (els.dmVideoCallStatus && activeVideoDeviceId) {
+          els.dmVideoCallStatus.textContent = `LIVE • ${currentLabel || currentRoomId}`;
+        }
         applyVideoRotation();
+        refreshActiveDmHeader();
       },
       onCameraStatus: (st) => applyCameraStatus(st),
       onStats: (st) => {
@@ -1610,6 +2175,9 @@
         els.waitingSpinner.hidden = dotState === 'error';
         els.waitingText.textContent = text;
         els.singleReconnectBtn.hidden = !showRetry;
+        if (els.dmVideoCallStatus && activeVideoDeviceId) {
+          els.dmVideoCallStatus.textContent = text;
+        }
         if (dotState === 'error') {
           els.liveChip.classList.remove('is-live');
           els.liveLabel.textContent = 'ERROR';
@@ -1630,6 +2198,9 @@
         els.waitingSpinner.hidden = false;
         els.singleReconnectBtn.hidden = false;
         els.waitingText.textContent = text;
+        if (els.dmVideoCallStatus && activeVideoDeviceId) {
+          els.dmVideoCallStatus.textContent = text;
+        }
         els.liveChip.classList.remove('is-live');
         els.liveLabel.textContent = 'OFFLINE';
         setStatus('connecting', 'Reconnecting...');
@@ -1689,14 +2260,17 @@
   function openMultiView(mode) {
     stopSingleClient();
     stopAllGridTiles();
+    mountViewerStageStandalone();
 
     gridMode = mode || (authToken && authUser ? 'account' : 'guest');
     els.connectCard.hidden = true;
+    els.dmWorkspace.hidden = true;
     els.viewerStage.hidden = true;
     els.multiStage.hidden = false;
     els.disconnectBtn.hidden = false;
     els.saveCurrentRoomBtn.hidden = true;
     els.multiViewNavBtn.hidden = true;
+    els.navChatsBtn.hidden = !(authToken && authUser);
     els.deviceBadge.hidden = true;
     els.batteryBadge.hidden = true;
     els.viewersBadge.hidden = true;
@@ -2035,6 +2609,14 @@
     snapBtn.addEventListener('click', () => downloadSnapshot(videoEl, cleanId, tileRot));
 
     expandBtn.addEventListener('click', () => {
+      if (isAccountDevice && authToken) {
+        const matched = accountDevices.find((d) => d.roomId === cleanId);
+        if (matched) {
+          stopAllGridTiles();
+          openDmThread(matched.deviceId, true);
+          return;
+        }
+      }
       connectToRoom(cleanId, tilePin, titleStrong.textContent, useAccountToken);
     });
 
@@ -2155,14 +2737,123 @@
 
   els.signOutBtn.addEventListener('click', () => {
     closePairingBox();
+    stopDmVideoCall();
     setAuthSession('', null);
     showConnectHome();
   });
 
+  els.navChatsBtn?.addEventListener('click', showConnectHome);
   els.openAccountGridBtn.addEventListener('click', () => openMultiView('account'));
   els.generatePairBtn?.addEventListener('click', requestNewPairingCode);
+  els.dmEmptyPairBtn?.addEventListener('click', requestNewPairingCode);
   els.refreshPairBtn?.addEventListener('click', requestNewPairingCode);
   els.closePairBoxBtn?.addEventListener('click', closePairingBox);
+
+  els.dmSettingsToggleBtn?.addEventListener('click', () => {
+    if (els.dmSettingsDrawer) {
+      els.dmSettingsDrawer.hidden = !els.dmSettingsDrawer.hidden;
+    }
+  });
+  els.closeDmSettingsBtn?.addEventListener('click', () => {
+    if (els.dmSettingsDrawer) els.dmSettingsDrawer.hidden = true;
+  });
+  els.openGuestFromDmBtn?.addEventListener('click', () => {
+    if (els.dmSettingsDrawer) els.dmSettingsDrawer.hidden = true;
+    els.dmWorkspace.hidden = true;
+    els.connectCard.hidden = false;
+    els.disconnectBtn.hidden = false;
+    mountDiagInto(els.connectCard);
+    switchHomeTab('guest');
+  });
+
+  els.dmSearchInput?.addEventListener('input', () => {
+    dmSearchQuery = els.dmSearchInput.value || '';
+    renderAccountDevicesList();
+  });
+
+  els.dmMobileBackBtn?.addEventListener('click', () => {
+    els.dmWorkspace?.classList.remove('mobile-thread-open');
+  });
+
+  els.dmCallBtn?.addEventListener('click', () => {
+    const dev = accountDevices.find((d) => d.deviceId === selectedChatDeviceId);
+    if (!dev) return;
+    if (activeVideoDeviceId === dev.deviceId && !els.viewerStage.hidden) {
+      stopDmVideoCall();
+    } else if (dev.online) {
+      startDmVideoForDevice(dev);
+    }
+  });
+
+  els.dmEndCallBtn?.addEventListener('click', stopDmVideoCall);
+  els.dmAddGridBtn?.addEventListener('click', () => openMultiView('account'));
+
+  els.dmUnlinkBtn?.addEventListener('click', async () => {
+    const dev = accountDevices.find((d) => d.deviceId === selectedChatDeviceId);
+    if (!dev) return;
+    if (!confirm(`Unlink "${dev.deviceName}" from your account?`)) return;
+    await fetch(`/api/devices/${encodeURIComponent(dev.deviceId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${authToken}` },
+    }).catch(() => {});
+  });
+
+  async function sendLiveVideoFrameToChat() {
+    if (!selectedChatDeviceId) return;
+    const dataUrl = captureVideoFrameJpeg(els.remoteVideo, videoRotation, videoMirrored);
+    if (!dataUrl) {
+      alert('Video stream is not ready yet.');
+      return;
+    }
+    const caption = els.dmMessageInput?.value?.trim() || '';
+    const ok = await sendDmPayload({ kind: 'snapshot', text: caption, imageDataUrl: dataUrl });
+    if (ok && caption && els.dmMessageInput) {
+      els.dmMessageInput.value = '';
+    }
+  }
+
+  els.dmSnapToChatTopBtn?.addEventListener('click', sendLiveVideoFrameToChat);
+  els.dmLiveSnapBtn?.addEventListener('click', sendLiveVideoFrameToChat);
+
+  els.dmPhotoBtn?.addEventListener('click', () => {
+    if (!selectedChatDeviceId) return;
+    els.dmPhotoInput?.click();
+  });
+
+  els.dmPhotoInput?.addEventListener('change', async () => {
+    const file = els.dmPhotoInput.files && els.dmPhotoInput.files[0];
+    els.dmPhotoInput.value = '';
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageFileJpeg(file);
+      const caption = els.dmMessageInput?.value?.trim() || '';
+      const ok = await sendDmPayload({ kind: 'snapshot', text: caption, imageDataUrl: dataUrl });
+      if (ok && caption && els.dmMessageInput) {
+        els.dmMessageInput.value = '';
+      }
+    } catch (err) {
+      alert(err?.message || 'Unable to process image.');
+    }
+  });
+
+  els.dmComposerForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const text = els.dmMessageInput?.value?.trim() || '';
+    if (!text || !selectedChatDeviceId) return;
+    els.dmSendBtn.disabled = true;
+    const ok = await sendDmPayload({ kind: 'text', text, imageDataUrl: '' });
+    els.dmSendBtn.disabled = false;
+    if (ok) {
+      els.dmMessageInput.value = '';
+      els.dmMessageInput.focus();
+    }
+  });
+
+  els.lightboxCloseBtn?.addEventListener('click', closeLightbox);
+  els.imageLightbox?.addEventListener('click', (e) => {
+    if (e.target === els.imageLightbox) closeLightbox();
+  });
+
   els.copyPairLinkBtn?.addEventListener('click', async () => {
     if (!activePairUrl) return;
     try {

@@ -186,4 +186,36 @@ object AuthClient {
             onFailure = { err -> onResult(null, err) }
         )
     }
+
+    fun registerDevice(
+        rawServerUrl: String,
+        authToken: String,
+        deviceId: String,
+        roomId: String,
+        deviceName: String,
+        onResult: (assignedRoomId: String?, error: String?) -> Unit
+    ) {
+        val baseUrl = Prefs.normalizeHttpBaseUrl(rawServerUrl)
+        val bodyJson = JSONObject()
+            .put("deviceId", deviceId.trim())
+            .put("roomId", roomId.trim())
+            .put("deviceName", deviceName.trim())
+            .toString()
+
+        val request = Request.Builder()
+            .url("$baseUrl/api/devices/register")
+            .header("Authorization", "Bearer $authToken")
+            .post(bodyJson.toRequestBody(jsonMediaType))
+            .build()
+
+        executeJsonWithRetry(
+            request = request,
+            onSuccess = { parsed ->
+                val dev = parsed.optJSONObject("device")
+                val resolvedRoom = dev?.optString("roomId").orEmpty()
+                onResult(resolvedRoom.ifBlank { roomId }, null)
+            },
+            onFailure = { err -> onResult(null, err) }
+        )
+    }
 }

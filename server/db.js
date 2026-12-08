@@ -21,6 +21,7 @@ function createStore(options = {}) {
     users: [],
     devices: [],
     pairingCodes: [],
+    chatMessages: [],
   };
 
   function hashPassword(password) {
@@ -46,6 +47,7 @@ function createStore(options = {}) {
         users: [],
         devices: [],
         pairingCodes: [],
+        chatMessages: [],
       };
       saveJsonStore();
       return;
@@ -57,6 +59,7 @@ function createStore(options = {}) {
         users: Array.isArray(parsed.users) ? parsed.users : [],
         devices: Array.isArray(parsed.devices) ? parsed.devices : [],
         pairingCodes: Array.isArray(parsed.pairingCodes) ? parsed.pairingCodes : [],
+        chatMessages: Array.isArray(parsed.chatMessages) ? parsed.chatMessages : [],
       };
     } catch {
       memoryStore = {
@@ -64,6 +67,7 @@ function createStore(options = {}) {
         users: [],
         devices: [],
         pairingCodes: [],
+        chatMessages: [],
       };
     }
   }
@@ -120,6 +124,24 @@ function createStore(options = {}) {
           expires_at BIGINT NOT NULL,
           created_at BIGINT NOT NULL
         );
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS chat_messages (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          device_id TEXT NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
+          room_id TEXT NOT NULL,
+          sender_role TEXT NOT NULL,
+          sender_name TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          text TEXT NOT NULL,
+          image_data_url TEXT NOT NULL,
+          created_at BIGINT NOT NULL
+        );
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_thread
+        ON chat_messages (user_id, device_id, created_at DESC);
       `);
 
       const existingSecret = await pool.query(
@@ -322,6 +344,9 @@ function createStore(options = {}) {
       (d) => !(d.deviceId === deviceId && d.userId === userId)
     );
     if (memoryStore.devices.length !== before) {
+      memoryStore.chatMessages = memoryStore.chatMessages.filter(
+        (m) => !(m.deviceId === deviceId && m.userId === userId)
+      );
       saveJsonStore();
       return true;
     }
@@ -447,6 +472,159 @@ function createStore(options = {}) {
     return found;
   }
 
+  async function addChatMessage({
+    userId,
+    deviceId,
+    roomId,
+    senderRole,
+    senderName,
+    kind,
+    text,
+    imageDataUrl,
+  }) {
+    const id = `msg_${crypto.randomBytes(8).toString('hex')}`;
+    const createdAt = Date.now();
+    const cleanRole = senderRole === 'device' ? 'device' : 'owner';
+    const cleanKind = kind === 'snapshot' ? 'snapshot' : 'text';
+    const cleanName = String(senderName || (cleanRole === 'device' ? 'Device' : 'Owner'))
+      .trim()
+      .slice(0, 64) || 'User';
+    const cleanText = String(text || '').trim().slice(0, 2000);
+    const cleanImage = cleanKind === 'snapshot' ? String(imageDataUrl || '') : '';
+    const record = {
+      id,
+      userId,
+      deviceId,
+      roomId: String(roomId || '').trim(),
+      senderRole: cleanRole,
+      senderName: cleanName,
+      kind: cleanKind,
+      text: cleanText,
+      imageDataUrl: cleanImage,
+      createdAt,
+    };
+
+    if (pool) {
+      await pool.query(
+        `INSERT INTO chat_messages
+           (id, user_id, device_id, room_id, sender_role, sender_name, kind, text, image_data_url, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [
+          record.id,
+          record.userId,
+          record.deviceId,
+          record.roomId,
+          record.senderRole,
+          record.senderName,
+          record.kind,
+          record.text,
+          record.imageDataUrl,
+          record.createdAt,
+        ]
+      );
+      await pool.query(
+        `DELETE FROM chat_messages
+         WHERE user_id = $1 AND device_id = $2
+           AND id NOT IN (
+             SELECT id FROM chat_messages
+             WHERE user_id = $1 AND device_id = $2
+             ORDER BY created_at DESC
+             LIMIT 100
+           )`,
+        [userId, deviceId]
+      );
+      return record;
+    }
+
+    memoryStore.chatMessages.push(record);
+    const threadMessages = memoryStore.chatMessages
+      .filter((m) => m.userId === userId && m.deviceId === deviceId)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    if (threadMessages.length > 100) {
+      const keepIds = new Set(threadMessages.slice(-100).map((m) => m.id));
+      memoryStore.chatMessages = memoryStore.chatMessages.filter(
+        (m) => !(m.userId === userId && m.deviceId === deviceId) || keepIds.has(m.id)
+      );
+    }
+    saveJsonStore();
+    return record;
+  }
+
+  async function listChatMessages(userId, deviceId, limit = 80) {
+    const capped = Math.max(1, Math.min(100, Number(limit) || 80));
+    if (pool) {
+      const res = await pool.query(
+        `SELECT id, user_id, device_id, room_id, sender_role, sender_name, kind, text, image_data_url, created_at
+         FROM chat_messages
+         WHERE user_id = $1 AND device_id = $2
+         ORDER BY created_at DESC
+         LIMIT $3`,
+        [userId, deviceId, capped]
+      );
+      return res.rows
+        .map((r) => ({
+          id: r.id,
+          userId: r.user_id,
+          deviceId: r.device_id,
+          roomId: r.room_id,
+          senderRole: r.sender_role,
+          senderName: r.sender_name,
+          kind: r.kind,
+          text: r.text,
+          imageDataUrl: r.image_data_url,
+          createdAt: Number(r.created_at),
+        }))
+        .reverse();
+    }
+
+    return memoryStore.chatMessages
+      .filter((m) => m.userId === userId && m.deviceId === deviceId)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .slice(-capped);
+  }
+
+  async function getLatestChatSummariesForUser(userId) {
+    const summaryMap = {};
+    if (!userId) return summaryMap;
+    if (pool) {
+      const res = await pool.query(
+        `SELECT DISTINCT ON (device_id)
+           id, device_id, sender_role, sender_name, kind, text, created_at
+         FROM chat_messages
+         WHERE user_id = $1
+         ORDER BY device_id, created_at DESC`,
+        [userId]
+      );
+      for (const r of res.rows) {
+        summaryMap[r.device_id] = {
+          id: r.id,
+          senderRole: r.sender_role,
+          senderName: r.sender_name,
+          kind: r.kind,
+          text: r.text,
+          createdAt: Number(r.created_at),
+        };
+      }
+      return summaryMap;
+    }
+
+    for (const m of memoryStore.chatMessages) {
+      if (m.userId !== userId) continue;
+      const existing = summaryMap[m.deviceId];
+      if (!existing || m.createdAt >= existing.createdAt) {
+        summaryMap[m.deviceId] = {
+          id: m.id,
+          senderRole: m.senderRole,
+          senderName: m.senderName,
+          kind: m.kind,
+          text: m.text,
+          createdAt: m.createdAt,
+        };
+      }
+    }
+    return summaryMap;
+  }
+
   async function close() {
     if (pool) {
       await pool.end();
@@ -468,6 +646,9 @@ function createStore(options = {}) {
     claimPairingCode,
     listDevicesForUser,
     deleteDeviceForUser,
+    addChatMessage,
+    listChatMessages,
+    getLatestChatSummariesForUser,
     close,
   };
 }

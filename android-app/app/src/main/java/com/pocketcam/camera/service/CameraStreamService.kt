@@ -559,6 +559,15 @@ class CameraStreamService : LifecycleService() {
     fun toggleTorch() = webRtcManager?.setTorch(!_state.value.torchEnabled)
     fun toggleMic() = webRtcManager?.setMicEnabled(!_state.value.micEnabled)
 
+    fun captureSnapshotDataUrl(onResult: (String?) -> Unit) {
+        val manager = webRtcManager
+        if (manager == null) {
+            onResult(null)
+            return
+        }
+        manager.captureSnapshotDataUrl(onResult)
+    }
+
     fun setVideoQuality(preset: VideoQualityPreset) {
         Prefs.setVideoQuality(applicationContext, preset)
         _state.update { it.copy(videoQuality = preset) }
