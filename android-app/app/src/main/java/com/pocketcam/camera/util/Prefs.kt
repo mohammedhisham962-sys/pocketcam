@@ -20,6 +20,7 @@ object Prefs {
     private const val KEY_CAMERA_SECRET = "camera_secret"
     private const val KEY_AUTH_TOKEN = "auth_token"
     private const val KEY_AUTH_USERNAME = "auth_username"
+    private const val KEY_AUTH_SCOPE = "auth_scope"
     private const val KEY_DEVICE_ID = "device_id"
     private const val KEY_DEVICE_ACCOUNT = "device_account"
     private const val KEY_DEVICE_LABEL = "device_label"
@@ -139,12 +140,37 @@ object Prefs {
     fun getAuthUsername(context: Context): String =
         prefs(context).getString(KEY_AUTH_USERNAME, "") ?: ""
 
+    fun getAuthScope(context: Context): String =
+        prefs(context).getString(KEY_AUTH_SCOPE, "account") ?: "account"
+
     fun saveAuthSession(context: Context, token: String, username: String) {
         val cleanUser = username.trim()
         rotateIdentityForNewAccount(context, cleanUser)
         prefs(context).edit()
             .putString(KEY_AUTH_TOKEN, token.trim())
             .putString(KEY_AUTH_USERNAME, cleanUser)
+            .putString(KEY_AUTH_SCOPE, "account")
+            .apply()
+    }
+
+    fun savePairedDeviceSession(
+        context: Context,
+        token: String,
+        ownerUsername: String,
+        deviceId: String,
+        roomId: String,
+        deviceName: String
+    ) {
+        prefs(context).edit()
+            .putString(KEY_AUTH_TOKEN, token.trim())
+            .putString(KEY_AUTH_USERNAME, ownerUsername.trim())
+            .putString(KEY_AUTH_SCOPE, "device")
+            .putString(KEY_DEVICE_ID, deviceId.trim())
+            .putString(KEY_ROOM_ID, roomId.trim())
+            .putString(KEY_DEVICE_LABEL, deviceName.trim())
+            .putString(KEY_DEVICE_ACCOUNT, ownerUsername.trim())
+            .putBoolean(KEY_PIN_ENABLED, false)
+            .putBoolean(KEY_AUTO_START, true)
             .apply()
     }
 
@@ -152,6 +178,7 @@ object Prefs {
         prefs(context).edit()
             .remove(KEY_AUTH_TOKEN)
             .remove(KEY_AUTH_USERNAME)
+            .remove(KEY_AUTH_SCOPE)
             .apply()
     }
 

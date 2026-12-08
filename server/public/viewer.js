@@ -106,7 +106,15 @@
 
     myDevicesPanel: document.getElementById('myDevicesPanel'),
     signedInHeading: document.getElementById('signedInHeading'),
+    generatePairBtn: document.getElementById('generatePairBtn'),
     openAccountGridBtn: document.getElementById('openAccountGridBtn'),
+    pairBox: document.getElementById('pairBox'),
+    closePairBoxBtn: document.getElementById('closePairBoxBtn'),
+    pairQrImg: document.getElementById('pairQrImg'),
+    pairCodeDisplay: document.getElementById('pairCodeDisplay'),
+    pairExpiryNote: document.getElementById('pairExpiryNote'),
+    copyPairLinkBtn: document.getElementById('copyPairLinkBtn'),
+    refreshPairBtn: document.getElementById('refreshPairBtn'),
     accountDevicesList: document.getElementById('accountDevicesList'),
     noAccountDevicesNote: document.getElementById('noAccountDevicesNote'),
 
@@ -205,6 +213,9 @@
   let dashWs = null;
   let dashPingTimer = null;
   let dashReconnectTimer = null;
+  let activePairUrl = '';
+  let activePairExpiresAt = 0;
+  let pairCountdownTimer = null;
 
   // --- Local Guest Saved Rooms Storage ---
   function loadSavedRooms() {
@@ -1167,6 +1178,63 @@
     }
   }
 
+  function closePairingBox() {
+    clearInterval(pairCountdownTimer);
+    pairCountdownTimer = null;
+    activePairUrl = '';
+    activePairExpiresAt = 0;
+    if (els.pairBox) els.pairBox.hidden = true;
+  }
+
+  function updatePairCountdown() {
+    if (!els.pairExpiryNote || !activePairExpiresAt) return;
+    const remSec = Math.max(0, Math.floor((activePairExpiresAt - Date.now()) / 1000));
+    if (remSec <= 0) {
+      els.pairExpiryNote.textContent = 'Expired — tap New Code to generate another.';
+      clearInterval(pairCountdownTimer);
+      pairCountdownTimer = null;
+      return;
+    }
+    const m = String(Math.floor(remSec / 60)).padStart(2, '0');
+    const s = String(remSec % 60).padStart(2, '0');
+    els.pairExpiryNote.textContent = `Expires in ${m}:${s} (single-use)`;
+  }
+
+  async function requestNewPairingCode() {
+    if (!authToken) return;
+    if (els.generatePairBtn) els.generatePairBtn.disabled = true;
+    if (els.refreshPairBtn) els.refreshPairBtn.disabled = true;
+    try {
+      const res = await fetch('/api/pairing/create', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({ ttlMinutes: 15 }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert(err.error || 'Unable to generate pairing code.');
+        return;
+      }
+      const data = await res.json();
+      activePairUrl = data.pairUrl || `${location.origin}/pair/${data.code}`;
+      activePairExpiresAt = data.expiresAt || Date.now() + 15 * 60 * 1000;
+      if (els.pairQrImg) els.pairQrImg.src = data.qrDataUrl || '';
+      if (els.pairCodeDisplay) els.pairCodeDisplay.textContent = data.code || '------';
+      if (els.pairBox) els.pairBox.hidden = false;
+      clearInterval(pairCountdownTimer);
+      updatePairCountdown();
+      pairCountdownTimer = setInterval(updatePairCountdown, 1000);
+    } catch {
+      alert('Network error generating pairing code.');
+    } finally {
+      if (els.generatePairBtn) els.generatePairBtn.disabled = false;
+      if (els.refreshPairBtn) els.refreshPairBtn.disabled = false;
+    }
+  }
+
   function connectDashboardSocket() {
     disconnectDashboardSocket();
     if (!authToken) return;
@@ -1187,8 +1255,14 @@
       let msg;
       try { msg = JSON.parse(event.data); } catch { return; }
       if (msg.type === 'devices_snapshot') {
+        const prevCount = accountDevices.length;
         accountDevices = Array.isArray(msg.devices) ? msg.devices : [];
         if (msg.diagnostics) renderServerDiagnostics(msg.diagnostics);
+        if (accountDevices.length > prevCount && els.pairBox && !els.pairBox.hidden && els.pairExpiryNote) {
+          clearInterval(pairCountdownTimer);
+          pairCountdownTimer = null;
+          els.pairExpiryNote.textContent = 'Device enrolled ✓ — Tap New Code to pair another phone.';
+        }
         renderAccountDevicesList();
         syncAccountGridTiles();
       } else if (msg.type === 'dashboard_auth_error') {
@@ -2080,11 +2154,28 @@
   });
 
   els.signOutBtn.addEventListener('click', () => {
+    closePairingBox();
     setAuthSession('', null);
     showConnectHome();
   });
 
   els.openAccountGridBtn.addEventListener('click', () => openMultiView('account'));
+  els.generatePairBtn?.addEventListener('click', requestNewPairingCode);
+  els.refreshPairBtn?.addEventListener('click', requestNewPairingCode);
+  els.closePairBoxBtn?.addEventListener('click', closePairingBox);
+  els.copyPairLinkBtn?.addEventListener('click', async () => {
+    if (!activePairUrl) return;
+    try {
+      await navigator.clipboard.writeText(activePairUrl);
+      const prev = els.copyPairLinkBtn.textContent;
+      els.copyPairLinkBtn.textContent = 'Copied!';
+      setTimeout(() => {
+        els.copyPairLinkBtn.textContent = prev;
+      }, 1500);
+    } catch {
+      window.prompt('Copy this pairing link:', activePairUrl);
+    }
+  });
 
   // --- Guest Connect Listeners ---
   els.connectForm.addEventListener('submit', (e) => {

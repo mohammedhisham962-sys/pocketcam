@@ -384,7 +384,10 @@ class CameraStreamService : LifecycleService() {
                 }
 
                 override fun onFatalError(message: String) {
-                    if (message.contains("session expired", ignoreCase = true)) {
+                    if (message.contains("session expired", ignoreCase = true) ||
+                        message.contains("unlinked", ignoreCase = true) ||
+                        message.contains("does not match", ignoreCase = true)
+                    ) {
                         Prefs.clearAuthSession(applicationContext)
                     }
                     _state.update {

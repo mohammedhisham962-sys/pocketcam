@@ -90,16 +90,42 @@
             <div class="saved-rooms-header">
               <div>
                 <h3 id="signedInHeading">My Permanent Cameras</h3>
-                <p class="muted small-note">Phones logged into this account appear here automatically.</p>
+                <p class="muted small-note">Phones linked to this account appear here automatically.</p>
               </div>
-              <button type="button" class="btn-send" id="openAccountGridBtn">
-                Open Grid View
-              </button>
+              <div class="account-header-actions">
+                <button type="button" class="btn-ghost" id="generatePairBtn">
+                  + Pair Phone
+                </button>
+                <button type="button" class="btn-send" id="openAccountGridBtn">
+                  Grid View
+                </button>
+              </div>
+            </div>
+
+            <div class="pair-box" id="pairBox" hidden>
+              <div class="pair-box-head">
+                <strong>Enroll a Phone with 1 Tap</strong>
+                <button type="button" class="tile-btn" id="closePairBoxBtn" title="Close">✕</button>
+              </div>
+              <p class="muted small-note">
+                Scan this QR code in PocketCam on the phone, or enter the 6-digit pairing code.
+              </p>
+              <div class="pair-content">
+                <img id="pairQrImg" class="pair-qr" alt="Pairing QR Code" />
+                <div class="pair-meta">
+                  <div class="pair-code-pill" id="pairCodeDisplay">------</div>
+                  <div class="muted small-note" id="pairExpiryNote">Expires in 15:00</div>
+                  <div class="pair-actions">
+                    <button type="button" class="btn-send" id="copyPairLinkBtn">Copy Link</button>
+                    <button type="button" class="btn-ghost" id="refreshPairBtn">New Code</button>
+                  </div>
+                </div>
+              </div>
             </div>
 
             <div class="saved-rooms-list" id="accountDevicesList"></div>
             <p class="muted small-note" id="noAccountDevicesNote" hidden>
-              No phones linked yet. Sign into the same account on PocketCam on your Android phone and tap Start Camera Stream.
+              No phones linked yet. Tap <strong>+ Pair Phone</strong> above and scan or enter the pairing code in PocketCam on your Android phone.
             </p>
           </div>
         </div>

@@ -3,6 +3,7 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const express = require('express');
+const QRCode = require('qrcode');
 const { WebSocketServer, WebSocket } = require('ws');
 const { createStore } = require('./db');
 
@@ -161,6 +162,7 @@ function signAuthToken(user) {
   const payloadObj = {
     uid: user.id,
     usr: user.username,
+    scope: 'account',
     iat: Date.now(),
   };
   const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
@@ -171,7 +173,24 @@ function signAuthToken(user) {
   return `${payloadB64}.${sig}`;
 }
 
-async function verifyAuthToken(token) {
+function signDeviceToken(user, deviceId, roomId) {
+  const payloadObj = {
+    uid: user.id,
+    usr: user.username,
+    scope: 'device',
+    did: deviceId,
+    rid: roomId,
+    iat: Date.now(),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', store.getAuthSecret())
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+async function verifyTokenDetails(token) {
   if (typeof token !== 'string' || !token.includes('.')) return null;
   const parts = token.trim().split('.');
   if (parts.length !== 2) return null;
@@ -193,7 +212,37 @@ async function verifyAuthToken(token) {
     return null;
   }
   const user = await store.getUserById(payload.uid);
-  return user;
+  if (!user) return null;
+  return {
+    user,
+    scope: payload.scope === 'device' ? 'device' : 'account',
+    deviceId: typeof payload.did === 'string' ? payload.did : null,
+    roomId: typeof payload.rid === 'string' ? payload.rid : null,
+  };
+}
+
+async function verifyAuthToken(token) {
+  const details = await verifyTokenDetails(token);
+  if (!details || details.scope === 'device') return null;
+  return details.user;
+}
+
+async function verifyCameraAuthToken(token) {
+  return verifyTokenDetails(token);
+}
+
+async function generateUniqueRoomId() {
+  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+  for (let attempt = 0; attempt < 16; attempt++) {
+    let suffix = '';
+    for (let i = 0; i < 6; i++) {
+      suffix += alphabet[crypto.randomInt(0, alphabet.length)];
+    }
+    const candidate = `cam-${suffix}`;
+    const taken = rooms.has(candidate) || (await store.isRoomIdTaken(candidate));
+    if (!taken) return candidate;
+  }
+  return `cam-${crypto.randomBytes(5).toString('hex')}`;
 }
 
 async function requireAuth(req, res, next) {
@@ -353,6 +402,156 @@ app.delete('/api/devices/:deviceId', requireAuth, async (req, res) => {
   }
 });
 
+function resolveServerOrigin(req) {
+  const proto = req.headers['x-forwarded-proto']?.split(',')[0]?.trim() || req.protocol || 'https';
+  const host = req.headers['x-forwarded-host']?.split(',')[0]?.trim() || req.get('host') || '';
+  return host ? `${proto}://${host}` : '';
+}
+
+app.post('/api/pairing/create', requireAuth, async (req, res) => {
+  try {
+    const ttlMinutesRaw = Number(req.body?.ttlMinutes ?? 15);
+    const ttlMinutes = Number.isFinite(ttlMinutesRaw)
+      ? Math.max(1, Math.min(1440, Math.round(ttlMinutesRaw)))
+      : 15;
+    const entry = await store.createPairingCode(req.user.id, ttlMinutes * 60 * 1000);
+    const origin = resolveServerOrigin(req);
+    const pairUrl = origin ? `${origin}/pair/${entry.code}` : `/pair/${entry.code}`;
+    const deepLink = `pocketcam://pair?server=${encodeURIComponent(origin)}&code=${entry.code}`;
+    const qrPayload = origin ? pairUrl : deepLink;
+    const qrDataUrl = await QRCode.toDataURL(qrPayload, {
+      width: 240,
+      margin: 1,
+      color: { dark: '#0b0f17', light: '#ffffff' },
+    });
+    res.status(201).json({
+      code: entry.code,
+      expiresAt: entry.expiresAt,
+      username: req.user.username,
+      pairUrl,
+      deepLink,
+      qrDataUrl,
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to create pairing code.' });
+  }
+});
+
+app.get('/api/pairing/preview', async (req, res) => {
+  const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || 'unknown';
+  const rateKey = `pair:${clientIp}`;
+  if (isRateLimited(rateKey)) {
+    res.status(429).json({ error: 'Too many pairing attempts. Wait 60 seconds and try again.' });
+    return;
+  }
+  try {
+    const code = String(req.query.code || '').trim();
+    const entry = await store.previewPairingCode(code);
+    if (!entry) {
+      recordFailedAttempt(rateKey);
+      res.status(404).json({ error: 'Pairing code is invalid or expired.' });
+      return;
+    }
+    const owner = await store.getUserById(entry.userId);
+    if (!owner) {
+      res.status(404).json({ error: 'Workspace owner no longer exists.' });
+      return;
+    }
+    res.json({
+      valid: true,
+      code: entry.code,
+      ownerUsername: owner.username,
+      expiresAt: entry.expiresAt,
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to validate pairing code.' });
+  }
+});
+
+app.post('/api/pairing/claim', async (req, res) => {
+  const clientIp = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket?.remoteAddress || 'unknown';
+  const rateKey = `pair:${clientIp}`;
+  if (isRateLimited(rateKey)) {
+    res.status(429).json({ error: 'Too many pairing attempts. Wait 60 seconds and try again.' });
+    return;
+  }
+  try {
+    const code = String(req.body?.code || '').trim();
+    const rawName = String(req.body?.deviceName || 'Android Camera').trim();
+    const deviceName = rawName.slice(0, 64) || 'Android Camera';
+
+    const claimed = await store.claimPairingCode(code);
+    if (!claimed) {
+      recordFailedAttempt(rateKey);
+      res.status(404).json({ error: 'Pairing code is invalid, expired, or already used.' });
+      return;
+    }
+
+    const owner = await store.getUserById(claimed.userId);
+    if (!owner) {
+      res.status(404).json({ error: 'Workspace account not found.' });
+      return;
+    }
+
+    failedAuthAttempts.delete(rateKey);
+    const deviceId = `dev_${crypto.randomBytes(6).toString('hex')}`;
+    const roomId = await generateUniqueRoomId();
+    await store.upsertDevice({
+      deviceId,
+      userId: owner.id,
+      roomId,
+      deviceName,
+    });
+
+    const token = signDeviceToken(owner, deviceId, roomId);
+    await notifyUserDashboards(owner.id);
+
+    res.status(201).json({
+      token,
+      tokenScope: 'device',
+      deviceId,
+      roomId,
+      deviceName,
+      ownerUsername: owner.username,
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to claim pairing code.' });
+  }
+});
+
+app.get(['/pair', '/pair/:code'], (req, res) => {
+  const rawCode = String(req.params.code || req.query.code || '').replace(/\D/g, '').slice(0, 6);
+  const safeCode = /^\d{6}$/.test(rawCode) ? rawCode : '';
+  const serverUrl = resolveServerOrigin(req);
+  const deepLink = safeCode
+    ? `pocketcam://pair?server=${encodeURIComponent(serverUrl)}&code=${encodeURIComponent(safeCode)}`
+    : `pocketcam://pair?server=${encodeURIComponent(serverUrl)}`;
+
+  res.type('html').send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>PocketCam — Pair Device</title>
+<style>
+  body { margin:0; font-family: system-ui, sans-serif; background:#0b0f17; color:#f3f6fc; display:grid; place-items:center; min-height:100dvh; padding:20px; }
+  .box { max-width:380px; width:100%; background:#131a26; border:1px solid rgba(255,255,255,0.1); border-radius:16px; padding:24px; text-align:center; }
+  .code { font-size:2rem; font-weight:800; letter-spacing:0.25em; background:#1b2434; padding:12px 16px; border-radius:12px; margin:16px 0; color:#60a5fa; }
+  a.btn { display:block; text-decoration:none; background:#3b82f6; color:#fff; font-weight:700; padding:13px 16px; border-radius:10px; margin-top:12px; }
+  p { color:#93a1b8; font-size:0.9rem; line-height:1.45; }
+</style>
+</head>
+<body>
+  <div class="box">
+    <h2>Pair Phone with PocketCam</h2>
+    <p>Open PocketCam on this Android phone, approve camera &amp; mic access, and link using this pairing code:</p>
+    ${safeCode ? `<div class="code">${safeCode}</div>` : '<p>Ask the dashboard owner for a 6-digit Pairing Code.</p>'}
+    <a class="btn" href="${deepLink}">Open PocketCam App</a>
+  </div>
+</body>
+</html>`);
+});
+
 app.get('/health', async (_req, res) => {
   const iceServers = await buildIceServersAsync();
   res.json({
@@ -481,15 +680,16 @@ async function handleRegisterCamera(ws, msg) {
   let deviceId = null;
   const authToken = typeof msg.authToken === 'string' ? msg.authToken.trim() : '';
   if (authToken) {
-    ownerUser = await verifyAuthToken(authToken);
-    if (!ownerUser) {
+    const authDetails = await verifyCameraAuthToken(authToken);
+    if (!authDetails) {
       safeSend(ws, {
         type: 'error',
         code: 'AUTH_INVALID',
-        message: 'Account session expired. Please sign in again.',
+        message: 'Account session expired. Please sign in or pair again.',
       });
       return;
     }
+    ownerUser = authDetails.user;
     deviceId = String(msg.deviceId || '').trim();
     if (!DEVICE_ID_REGEX.test(deviceId)) {
       safeSend(ws, {
@@ -498,6 +698,25 @@ async function handleRegisterCamera(ws, msg) {
         message: 'Valid device ID is required for account registration.',
       });
       return;
+    }
+    if (authDetails.scope === 'device') {
+      if (authDetails.deviceId !== deviceId) {
+        safeSend(ws, {
+          type: 'error',
+          code: 'AUTH_INVALID',
+          message: 'Device pairing token does not match this device ID.',
+        });
+        return;
+      }
+      const existingDevice = await store.getDeviceById(deviceId);
+      if (!existingDevice || existingDevice.userId !== ownerUser.id) {
+        safeSend(ws, {
+          type: 'error',
+          code: 'AUTH_INVALID',
+          message: 'This device was unlinked from the dashboard. Pair again to reconnect.',
+        });
+        return;
+      }
     }
   }
 

@@ -26,6 +26,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.pocketcam.camera.databinding.ActivityMainBinding
 import com.pocketcam.camera.model.CameraLens
 import com.pocketcam.camera.model.ConnectionStatus
@@ -36,6 +37,8 @@ import com.pocketcam.camera.model.VideoQualityPreset
 import com.pocketcam.camera.service.CameraStreamService
 import com.pocketcam.camera.service.RemoteTouchBridge
 import com.pocketcam.camera.signaling.AuthClient
+import com.pocketcam.camera.util.PairingPayloadParser
+import com.pocketcam.camera.util.ParsedPairingInput
 import com.pocketcam.camera.util.Prefs
 import com.pocketcam.camera.util.QrGenerator
 import kotlinx.coroutines.Job
@@ -61,6 +64,31 @@ class MainActivity : AppCompatActivity() {
     private var pendingActionSource: StreamSource = StreamSource.CAMERA
     private var pendingSwitchWhileLive = false
     private var autoStartAttempted = false
+
+    private val qrScanLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val qrText = result.data?.getStringExtra(QrScanActivity.EXTRA_QR_TEXT).orEmpty()
+            if (qrText.isNotBlank()) {
+                handleRawPairingInput(qrText)
+            }
+        }
+    }
+
+    private val qrCameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            qrScanLauncher.launch(Intent(this, QrScanActivity::class.java))
+        } else {
+            Toast.makeText(
+                this,
+                "Camera permission is required to scan a pairing QR code.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -148,6 +176,13 @@ class MainActivity : AppCompatActivity() {
         initInputs()
         setupListeners()
         updateSourceButtonsUI()
+        handleDeepLinkIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLinkIntent(intent)
     }
 
     override fun onStart() {
@@ -222,15 +257,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
+        binding.btnPairCode.setOnClickListener {
+            val raw = binding.etPairingCode.text?.toString().orEmpty()
+            handleRawPairingInput(raw)
+        }
+        binding.btnScanPairQr.setOnClickListener {
+            if (hasPermission(Manifest.permission.CAMERA)) {
+                qrScanLauncher.launch(Intent(this, QrScanActivity::class.java))
+            } else {
+                qrCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            }
+        }
         binding.btnAuthSignIn.setOnClickListener { performAccountAuth(register = false) }
         binding.btnAuthRegister.setOnClickListener { performAccountAuth(register = true) }
         binding.btnSignOut.setOnClickListener {
+            val wasDeviceScope = Prefs.getAuthScope(this) == "device"
             if (isStreamActive()) {
                 streamService?.stopStreaming()
             }
             Prefs.clearAuthSession(this)
             refreshAccountUI()
-            Toast.makeText(this, "Signed out", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                if (wasDeviceScope) "Device unlinked from dashboard" else "Signed out",
+                Toast.LENGTH_SHORT
+            ).show()
         }
         binding.switchAutoStart.setOnCheckedChangeListener { _, isChecked ->
             Prefs.setAutoStartEnabled(this, isChecked)
@@ -649,7 +700,10 @@ class MainActivity : AppCompatActivity() {
         if (!state.errorMessage.isNullOrBlank()) {
             binding.tvErrorBanner.text = state.errorMessage
             binding.tvErrorBanner.visibility = View.VISIBLE
-            if (state.errorMessage.contains("session expired", ignoreCase = true)) {
+            if (state.errorMessage.contains("session expired", ignoreCase = true) ||
+                state.errorMessage.contains("unlinked", ignoreCase = true) ||
+                state.errorMessage.contains("does not match", ignoreCase = true)
+            ) {
                 refreshAccountUI()
             }
         } else {
@@ -741,10 +795,119 @@ class MainActivity : AppCompatActivity() {
         val token = Prefs.getAuthToken(this)
         val username = Prefs.getAuthUsername(this)
         val loggedIn = token.isNotBlank() && username.isNotBlank()
+        val isDeviceScope = Prefs.getAuthScope(this) == "device"
         binding.accountLoggedOutBox.visibility = if (loggedIn) View.GONE else View.VISIBLE
         binding.accountLoggedInBox.visibility = if (loggedIn) View.VISIBLE else View.GONE
         if (loggedIn) {
-            binding.tvSignedInUser.text = "Signed in as $username"
+            if (isDeviceScope) {
+                val assignedId = Prefs.getOrCreateRoomId(this)
+                binding.tvSignedInUser.text = "Linked to $username • ID: $assignedId"
+                binding.btnSignOut.text = "Unlink"
+            } else {
+                binding.tvSignedInUser.text = "Signed in as $username"
+                binding.btnSignOut.text = "Sign Out"
+            }
+        }
+    }
+
+    private fun handleDeepLinkIntent(incoming: Intent?) {
+        val dataStr = incoming?.data?.toString()?.takeIf { it.isNotBlank() } ?: return
+        val parsed = PairingPayloadParser.parse(dataStr)
+        if (parsed != null) {
+            incoming.data = null
+            beginPairingApproval(parsed)
+        }
+    }
+
+    private fun handleRawPairingInput(rawText: String) {
+        val parsed = PairingPayloadParser.parse(rawText)
+        if (parsed == null) {
+            Toast.makeText(
+                this,
+                "Enter a valid 6-digit Pairing Code or scan a PocketCam Pairing QR.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        beginPairingApproval(parsed)
+    }
+
+    private fun setPairingControlsEnabled(enabled: Boolean) {
+        binding.btnPairCode.isEnabled = enabled
+        binding.btnScanPairQr.isEnabled = enabled
+        binding.btnAuthSignIn.isEnabled = enabled
+        binding.btnAuthRegister.isEnabled = enabled
+        binding.btnPairCode.text = if (enabled) "Pair Code" else "Checking..."
+    }
+
+    private fun beginPairingApproval(parsed: ParsedPairingInput) {
+        if (isStreamActive()) {
+            Toast.makeText(this, "Stop active stream before linking to another dashboard.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val targetServer = parsed.serverUrl?.takeIf { it.isNotBlank() }
+            ?: binding.etServerUrl.text?.toString()?.trim().orEmpty().ifBlank { Prefs.DEFAULT_SERVER_URL }
+
+        binding.etServerUrl.setText(targetServer)
+        Prefs.setServerUrl(this, targetServer)
+        binding.etPairingCode.setText(parsed.code)
+        setPairingControlsEnabled(false)
+
+        AuthClient.previewPairingCode(targetServer, parsed.code) { ownerUsername, err ->
+            setPairingControlsEnabled(true)
+            if (err != null || ownerUsername.isNullOrBlank()) {
+                Toast.makeText(this, err ?: "Invalid or expired pairing code.", Toast.LENGTH_LONG).show()
+                return@previewPairingCode
+            }
+
+            MaterialAlertDialogBuilder(this)
+                .setTitle("Link Phone to $ownerUsername?")
+                .setMessage(
+                    "This phone will be assigned a unique Device ID & Room ID under $ownerUsername's PocketCam web dashboard.\n\n" +
+                        "Live camera & microphone will be accessible from that dashboard while streaming is active. You can stop streaming or unlink anytime."
+                )
+                .setPositiveButton("Approve & Connect") { _, _ ->
+                    completePairingClaim(targetServer, parsed.code)
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+    }
+
+    private fun completePairingClaim(serverUrl: String, code: String) {
+        val deviceName = binding.etDeviceName.text?.toString()?.trim()
+            ?.takeIf { it.isNotBlank() } ?: Prefs.getDeviceLabel(this)
+        setPairingControlsEnabled(false)
+
+        AuthClient.claimPairingCode(serverUrl, code, deviceName) { claim, err ->
+            setPairingControlsEnabled(true)
+            if (err != null || claim == null) {
+                Toast.makeText(this, err ?: "Failed to pair device.", Toast.LENGTH_LONG).show()
+                return@claimPairingCode
+            }
+            Prefs.savePairedDeviceSession(
+                context = this,
+                token = claim.token,
+                ownerUsername = claim.ownerUsername,
+                deviceId = claim.deviceId,
+                roomId = claim.roomId,
+                deviceName = claim.deviceName
+            )
+            binding.etPairingCode.setText("")
+            binding.etRoomId.setText(claim.roomId)
+            binding.etDeviceName.setText(claim.deviceName)
+            binding.switchPinEnabled.isChecked = false
+            binding.tilPin.visibility = View.GONE
+            binding.switchAutoStart.isChecked = true
+            refreshAccountUI()
+            Toast.makeText(
+                this,
+                "Linked to ${claim.ownerUsername} (ID: ${claim.roomId}). Starting camera...",
+                Toast.LENGTH_LONG
+            ).show()
+            selectedSource = StreamSource.CAMERA
+            updateSourceButtonsUI()
+            requestPermissionsFor(StreamSource.CAMERA, switchWhileLive = false)
         }
     }
 

@@ -20,6 +20,7 @@ function createStore(options = {}) {
     authSecret: '',
     users: [],
     devices: [],
+    pairingCodes: [],
   };
 
   function hashPassword(password) {
@@ -44,6 +45,7 @@ function createStore(options = {}) {
         authSecret: crypto.randomBytes(32).toString('hex'),
         users: [],
         devices: [],
+        pairingCodes: [],
       };
       saveJsonStore();
       return;
@@ -54,12 +56,14 @@ function createStore(options = {}) {
         authSecret: parsed.authSecret || crypto.randomBytes(32).toString('hex'),
         users: Array.isArray(parsed.users) ? parsed.users : [],
         devices: Array.isArray(parsed.devices) ? parsed.devices : [],
+        pairingCodes: Array.isArray(parsed.pairingCodes) ? parsed.pairingCodes : [],
       };
     } catch {
       memoryStore = {
         authSecret: crypto.randomBytes(32).toString('hex'),
         users: [],
         devices: [],
+        pairingCodes: [],
       };
     }
   }
@@ -107,6 +111,14 @@ function createStore(options = {}) {
         CREATE TABLE IF NOT EXISTS app_config (
           key TEXT PRIMARY KEY,
           value TEXT NOT NULL
+        );
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS pairing_codes (
+          code TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          expires_at BIGINT NOT NULL,
+          created_at BIGINT NOT NULL
         );
       `);
 
@@ -316,6 +328,125 @@ function createStore(options = {}) {
     return false;
   }
 
+  async function getDeviceById(deviceId) {
+    if (!deviceId) return null;
+    if (pool) {
+      const res = await pool.query(
+        'SELECT device_id, user_id, room_id, device_name, last_seen_at, created_at FROM devices WHERE device_id = $1',
+        [deviceId]
+      );
+      if (res.rows.length === 0) return null;
+      const r = res.rows[0];
+      return {
+        deviceId: r.device_id,
+        userId: r.user_id,
+        roomId: r.room_id,
+        deviceName: r.device_name,
+        lastSeenAt: Number(r.last_seen_at),
+        createdAt: Number(r.created_at),
+      };
+    }
+    return memoryStore.devices.find((d) => d.deviceId === deviceId) || null;
+  }
+
+  async function isRoomIdTaken(roomId) {
+    if (!roomId) return false;
+    if (pool) {
+      const res = await pool.query('SELECT 1 FROM devices WHERE room_id = $1 LIMIT 1', [roomId]);
+      return res.rows.length > 0;
+    }
+    return memoryStore.devices.some((d) => d.roomId === roomId);
+  }
+
+  async function createPairingCode(userId, ttlMs = 15 * 60 * 1000) {
+    const now = Date.now();
+    const expiresAt = now + ttlMs;
+
+    if (pool) {
+      await pool.query('DELETE FROM pairing_codes WHERE expires_at < $1', [now]);
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const code = String(crypto.randomInt(100000, 1000000));
+        try {
+          await pool.query(
+            'INSERT INTO pairing_codes (code, user_id, expires_at, created_at) VALUES ($1, $2, $3, $4)',
+            [code, userId, expiresAt, now]
+          );
+          return { code, userId, expiresAt, createdAt: now };
+        } catch (err) {
+          if (err && err.code === '23505') continue;
+          throw err;
+        }
+      }
+      throw new Error('Could not generate pairing code.');
+    }
+
+    memoryStore.pairingCodes = memoryStore.pairingCodes.filter((p) => p.expiresAt >= now);
+    for (let attempt = 0; attempt < 12; attempt++) {
+      const code = String(crypto.randomInt(100000, 1000000));
+      if (memoryStore.pairingCodes.some((p) => p.code === code)) continue;
+      const entry = { code, userId, expiresAt, createdAt: now };
+      memoryStore.pairingCodes.push(entry);
+      saveJsonStore();
+      return entry;
+    }
+    throw new Error('Could not generate pairing code.');
+  }
+
+  async function previewPairingCode(rawCode) {
+    const code = String(rawCode || '').trim();
+    if (!/^\d{6}$/.test(code)) return null;
+    const now = Date.now();
+
+    if (pool) {
+      const res = await pool.query(
+        'SELECT code, user_id, expires_at, created_at FROM pairing_codes WHERE code = $1 AND expires_at >= $2',
+        [code, now]
+      );
+      if (res.rows.length === 0) return null;
+      const r = res.rows[0];
+      return {
+        code: r.code,
+        userId: r.user_id,
+        expiresAt: Number(r.expires_at),
+        createdAt: Number(r.created_at),
+      };
+    }
+
+    const entry = memoryStore.pairingCodes.find((p) => p.code === code && p.expiresAt >= now);
+    return entry || null;
+  }
+
+  async function claimPairingCode(rawCode) {
+    const code = String(rawCode || '').trim();
+    if (!/^\d{6}$/.test(code)) return null;
+    const now = Date.now();
+
+    if (pool) {
+      const res = await pool.query(
+        'DELETE FROM pairing_codes WHERE code = $1 AND expires_at >= $2 RETURNING code, user_id, expires_at, created_at',
+        [code, now]
+      );
+      if (res.rows.length === 0) return null;
+      const r = res.rows[0];
+      return {
+        code: r.code,
+        userId: r.user_id,
+        expiresAt: Number(r.expires_at),
+        createdAt: Number(r.created_at),
+      };
+    }
+
+    const beforeLen = memoryStore.pairingCodes.length;
+    const found = memoryStore.pairingCodes.find((p) => p.code === code && p.expiresAt >= now) || null;
+    memoryStore.pairingCodes = memoryStore.pairingCodes.filter(
+      (p) => p.expiresAt >= now && p.code !== code
+    );
+    if (memoryStore.pairingCodes.length !== beforeLen) {
+      saveJsonStore();
+    }
+    return found;
+  }
+
   async function close() {
     if (pool) {
       await pool.end();
@@ -330,6 +461,11 @@ function createStore(options = {}) {
     authenticateUser,
     getUserById,
     upsertDevice,
+    getDeviceById,
+    isRoomIdTaken,
+    createPairingCode,
+    previewPairingCode,
+    claimPairingCode,
     listDevicesForUser,
     deleteDeviceForUser,
     close,

@@ -11,14 +11,21 @@ function sha256(text) {
 }
 
 function waitForMessage(ws, predicate, timeoutMs = 4000) {
+  const callerStack = new Error().stack;
+  const seenTypes = [];
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup();
-      reject(new Error('Timed out waiting for WebSocket message'));
+      reject(
+        new Error(
+          `Timed out waiting for WebSocket message (seen: [${seenTypes.join(', ')}])\n${callerStack}`
+        )
+      );
     }, timeoutMs);
 
     function onMessage(raw) {
       const msg = JSON.parse(raw.toString('utf8'));
+      seenTypes.push(msg.type || JSON.stringify(msg));
       if (predicate(msg)) {
         cleanup();
         resolve(msg);
@@ -362,7 +369,184 @@ async function run() {
     assert.strictEqual(joinedPayload.latestStatus.orientationMode, 'portrait');
     statusViewer.close();
 
+    // 5. Pairing code / QR enrollment, device-scoped isolation, and unlink revocation
+    const createPairRes = await fetch(`http://127.0.0.1:${port}/api/pairing/create`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${userA.token}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.strictEqual(createPairRes.status, 201);
+    const pairCreated = await createPairRes.json();
+    assert.match(pairCreated.code, /^\d{6}$/);
+    assert.strictEqual(pairCreated.username, 'alice');
+    assert.ok(pairCreated.expiresAt > Date.now());
+    assert.ok(pairCreated.pairUrl.includes(`/pair/${pairCreated.code}`));
+    assert.ok(pairCreated.deepLink.includes(`code=${pairCreated.code}`));
+    assert.ok(pairCreated.qrDataUrl.startsWith('data:image/png;base64,'));
+
+    const pairPageRes = await fetch(`http://127.0.0.1:${port}/pair/${pairCreated.code}`);
+    assert.strictEqual(pairPageRes.status, 200);
+
+    const previewRes = await fetch(
+      `http://127.0.0.1:${port}/api/pairing/preview?code=${pairCreated.code}`
+    );
+    assert.strictEqual(previewRes.status, 200);
+    const previewJson = await previewRes.json();
+    assert.strictEqual(previewJson.valid, true);
+    assert.strictEqual(previewJson.ownerUsername, 'alice');
+
+    const claimRes = await fetch(`http://127.0.0.1:${port}/api/pairing/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: pairCreated.code,
+        deviceName: 'Client Phone X',
+      }),
+    });
+    assert.strictEqual(claimRes.status, 201);
+    const claimed = await claimRes.json();
+    assert.strictEqual(claimed.tokenScope, 'device');
+    assert.strictEqual(claimed.deviceName, 'Client Phone X');
+    assert.strictEqual(claimed.ownerUsername, 'alice');
+    assert.ok(claimed.token);
+    assert.ok(claimed.deviceId);
+    assert.ok(claimed.roomId);
+
+    // Single-use: claiming the same pairing code a second time must fail
+    const secondClaimRes = await fetch(`http://127.0.0.1:${port}/api/pairing/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: pairCreated.code,
+        deviceName: 'Client Phone Duplicate',
+      }),
+    });
+    assert.strictEqual(secondClaimRes.status, 404);
+
+    // Security isolation: device-scoped token must not access owner endpoints or other rooms
+    const devListWithDeviceToken = await fetch(`http://127.0.0.1:${port}/api/devices`, {
+      headers: { Authorization: `Bearer ${claimed.token}` },
+    });
+    assert.strictEqual(devListWithDeviceToken.status, 401);
+
+    const isolatedWs = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((r) => isolatedWs.once('open', r));
+
+    const dashErrPromise = waitForMessage(isolatedWs, (m) => m.type === 'dashboard_auth_error');
+    isolatedWs.send(
+      JSON.stringify({
+        type: 'subscribe_dashboard',
+        authToken: claimed.token,
+      })
+    );
+    await dashErrPromise;
+
+    const roomErrPromise = waitForMessage(isolatedWs, (m) => m.type === 'room_error');
+    isolatedWs.send(
+      JSON.stringify({
+        type: 'join_viewer',
+        roomId: 'dev-alice-01',
+        authToken: claimed.token,
+      })
+    );
+    const roomErr = await roomErrPromise;
+    assert.strictEqual(roomErr.code, 'ACCOUNT_PRIVATE');
+    isolatedWs.close();
     reconnectCam.close();
+
+    // Paired camera connects with assigned device token, deviceId, and roomId
+    const ownerDashWs = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((r) => ownerDashWs.once('open', r));
+    const initialSnapPromise = waitForMessage(ownerDashWs, (m) => m.type === 'devices_snapshot');
+    ownerDashWs.send(
+      JSON.stringify({
+        type: 'subscribe_dashboard',
+        authToken: userA.token,
+      })
+    );
+    await initialSnapPromise;
+
+    const pairedOnlineSnapPromise = waitForMessage(
+      ownerDashWs,
+      (m) =>
+        m.type === 'devices_snapshot' &&
+        Array.isArray(m.devices) &&
+        m.devices.some((d) => d.deviceId === claimed.deviceId && d.online === true)
+    );
+
+    const pairedCamWs = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((r) => pairedCamWs.once('open', r));
+    const pairedRegPromise = waitForMessage(pairedCamWs, (m) => m.type === 'registered');
+    pairedCamWs.send(
+      JSON.stringify({
+        type: 'register_camera',
+        cameraSecret: 'paired-secret-1234',
+        authToken: claimed.token,
+        deviceId: claimed.deviceId,
+        roomId: claimed.roomId,
+        deviceName: claimed.deviceName,
+        pinRequired: false,
+      })
+    );
+    const pairedReg = await pairedRegPromise;
+    assert.strictEqual(pairedReg.roomId, claimed.roomId);
+
+    const pairedSnap = await pairedOnlineSnapPromise;
+    const pairedEntry = pairedSnap.devices.find((d) => d.deviceId === claimed.deviceId);
+    assert.ok(pairedEntry);
+    assert.strictEqual(pairedEntry.online, true);
+    assert.strictEqual(pairedEntry.deviceName, 'Client Phone X');
+
+    // Owner joins the paired camera room without PIN
+    const ownerViewerWs = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((r) => ownerViewerWs.once('open', r));
+    const ownerJoinedPromise = waitForMessage(ownerViewerWs, (m) => m.type === 'joined');
+    ownerViewerWs.send(
+      JSON.stringify({
+        type: 'join_viewer',
+        roomId: claimed.roomId,
+        authToken: userA.token,
+      })
+    );
+    const ownerJoined = await ownerJoinedPromise;
+    assert.strictEqual(ownerJoined.roomId, claimed.roomId);
+    ownerViewerWs.close();
+
+    // Unlink paired device as owner -> closes active camera socket & revokes device token
+    const pairedClosedPromise = new Promise((resolve) => {
+      pairedCamWs.once('close', resolve);
+    });
+    const deleteRes = await fetch(
+      `http://127.0.0.1:${port}/api/devices/${encodeURIComponent(claimed.deviceId)}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${userA.token}` },
+      }
+    );
+    assert.strictEqual(deleteRes.status, 200);
+    await pairedClosedPromise;
+
+    const revokedCamWs = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((r) => revokedCamWs.once('open', r));
+    const revokedErrPromise = waitForMessage(revokedCamWs, (m) => m.type === 'error');
+    revokedCamWs.send(
+      JSON.stringify({
+        type: 'register_camera',
+        cameraSecret: 'paired-secret-1234',
+        authToken: claimed.token,
+        deviceId: claimed.deviceId,
+        roomId: claimed.roomId,
+        deviceName: claimed.deviceName,
+      })
+    );
+    const revokedErr = await revokedErrPromise;
+    assert.strictEqual(revokedErr.code, 'AUTH_INVALID');
+    revokedCamWs.close();
+    ownerDashWs.close();
+
     console.log('ALL SIGNALING TESTS PASSED');
   } finally {
     serverProc.kill();
