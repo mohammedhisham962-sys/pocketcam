@@ -1,5 +1,6 @@
 package com.pocketcam.camera
 
+import com.pocketcam.camera.model.OrientationMode
 import com.pocketcam.camera.model.VideoQualityPreset
 import com.pocketcam.camera.webrtc.SdpMediaOptimizer
 import org.junit.Assert.assertEquals
@@ -69,5 +70,13 @@ class SdpMediaOptimizerTest {
         assertEquals(VideoQualityPreset.HD_720, VideoQualityPreset.fromId("hd_720"))
         assertEquals(VideoQualityPreset.SMOOTH_60, VideoQualityPreset.fromId("SMOOTH_60"))
         assertEquals(VideoQualityPreset.SAVER_480, VideoQualityPreset.fromId("saver_480"))
+    }
+
+    @Test
+    fun orientationMode_fromId_resolvesAndFallsBackSafely() {
+        assertEquals(OrientationMode.AUTO, OrientationMode.fromId(null))
+        assertEquals(OrientationMode.AUTO, OrientationMode.fromId("invalid"))
+        assertEquals(OrientationMode.PORTRAIT, OrientationMode.fromId("portrait"))
+        assertEquals(OrientationMode.LANDSCAPE, OrientationMode.fromId("LANDSCAPE"))
     }
 }

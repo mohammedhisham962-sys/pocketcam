@@ -66,9 +66,15 @@ function createStore(options = {}) {
 
   function saveJsonStore() {
     fs.mkdirSync(path.dirname(jsonFilePath), { recursive: true });
+    const serialized = JSON.stringify(memoryStore, null, 2);
     const tmpPath = `${jsonFilePath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(memoryStore, null, 2), 'utf8');
-    fs.renameSync(tmpPath, jsonFilePath);
+    fs.writeFileSync(tmpPath, serialized, 'utf8');
+    try {
+      fs.renameSync(tmpPath, jsonFilePath);
+    } catch {
+      fs.writeFileSync(jsonFilePath, serialized, 'utf8');
+      try { fs.unlinkSync(tmpPath); } catch {}
+    }
   }
 
   async function init() {
@@ -285,7 +291,10 @@ function createStore(options = {}) {
         createdAt: Number(r.created_at),
       }));
     }
-    return memoryStore.devices.filter((d) => d.userId === userId);
+    return memoryStore.devices
+      .filter((d) => d.userId === userId)
+      .slice()
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
   }
 
   async function deleteDeviceForUser(deviceId, userId) {

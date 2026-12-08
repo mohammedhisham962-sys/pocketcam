@@ -17,6 +17,17 @@ enum class StreamSource {
     SCREEN
 }
 
+enum class OrientationMode(val id: String, val displayName: String) {
+    AUTO("auto", "Auto"),
+    PORTRAIT("portrait", "Portrait"),
+    LANDSCAPE("landscape", "Landscape");
+
+    companion object {
+        fun fromId(id: String?): OrientationMode =
+            entries.firstOrNull { it.id.equals(id?.trim(), ignoreCase = true) } ?: AUTO
+    }
+}
+
 enum class VideoQualityPreset(
     val id: String,
     val displayName: String,
@@ -99,6 +110,11 @@ data class StreamState(
     val maxZoom: Float = 4.0f,
     val micEnabled: Boolean = true,
     val videoQuality: VideoQualityPreset = VideoQualityPreset.FHD_1080,
+    val orientationMode: OrientationMode = OrientationMode.AUTO,
+    val exposureIndex: Int = 0,
+    val minExposure: Int = 0,
+    val maxExposure: Int = 0,
+    val talkbackActive: Boolean = false,
     val remoteControlEnabled: Boolean = false,
     val viewerCount: Int = 0,
     val batteryLevel: Int = -1,

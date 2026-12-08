@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.media.AudioManager
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Handler
@@ -21,7 +22,9 @@ import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -29,6 +32,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.pocketcam.camera.model.CameraLens
+import com.pocketcam.camera.model.OrientationMode
 import com.pocketcam.camera.model.StreamSource
 import com.pocketcam.camera.model.VideoQualityPreset
 import org.json.JSONArray
@@ -58,6 +62,7 @@ import org.webrtc.audio.JavaAudioDeviceModule
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -76,7 +81,12 @@ class CameraXWebRtcManager(
             minZoom: Float,
             maxZoom: Float,
             micEnabled: Boolean,
-            videoQuality: VideoQualityPreset
+            videoQuality: VideoQualityPreset,
+            orientationMode: OrientationMode,
+            exposureIndex: Int,
+            minExposure: Int,
+            maxExposure: Int,
+            talkbackActive: Boolean
         )
         fun onSendSignal(viewerId: String, payload: JSONObject)
         fun onRemoteControlCommand(viewerId: String, command: JSONObject)
@@ -90,7 +100,11 @@ class CameraXWebRtcManager(
         val peerConnection: PeerConnection,
         var dataChannel: DataChannel? = null,
         var remoteDescSet: Boolean = false,
-        val pendingIce: MutableList<IceCandidate> = mutableListOf()
+        val pendingIce: MutableList<IceCandidate> = mutableListOf(),
+        var remoteAudioTrack: AudioTrack? = null,
+        var talkbackRequested: Boolean = false,
+        var iceRestartAttempted: Boolean = false,
+        var pendingDisconnectCheck: Runnable? = null
     )
 
     val eglBase: EglBase = EglBase.create()
@@ -126,21 +140,62 @@ class CameraXWebRtcManager(
     private var maxZoom: Float = 4.0f
     private var micEnabled: Boolean = true
     private var currentQuality: VideoQualityPreset = VideoQualityPreset.FHD_1080
-    private var started = false
+    private var orientationMode: OrientationMode = OrientationMode.AUTO
+    private var exposureIndex: Int = 0
+    private var minExposure: Int = 0
+    private var maxExposure: Int = 0
+    private var talkbackRouted: Boolean = false
+    private var savedAudioMode: Int = AudioManager.MODE_NORMAL
+    private var savedSpeakerphoneOn: Boolean = false
 
+    @Volatile
+    private var started = false
+    @Volatile
+    private var releasing = false
+
+    private var customIceServers: List<PeerConnection.IceServer> = emptyList()
     private var iceServers: List<PeerConnection.IceServer> = listOf(
         PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-        PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
+        PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
+        PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer()
     )
+
+    fun setCustomTurnServer(urlRaw: String, username: String, password: String) {
+        val cleaned = urlRaw.trim()
+        if (cleaned.isEmpty()) {
+            customIceServers = emptyList()
+            return
+        }
+        val urls = cleaned.split(Regex("[\\s,]+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { if (it.startsWith("turn:", true) || it.startsWith("turns:", true) || it.startsWith("stun:", true)) it else "turn:$it" }
+        if (urls.isEmpty()) {
+            customIceServers = emptyList()
+            return
+        }
+        val builder = PeerConnection.IceServer.builder(urls)
+        if (username.isNotBlank()) builder.setUsername(username.trim())
+        if (password.isNotBlank()) builder.setPassword(password.trim())
+        customIceServers = listOf(builder.createIceServer())
+    }
 
     fun startCapture(
         initialSource: StreamSource = StreamSource.CAMERA,
         projectionData: Intent? = null,
-        initialQuality: VideoQualityPreset = VideoQualityPreset.FHD_1080
+        initialQuality: VideoQualityPreset = VideoQualityPreset.FHD_1080,
+        initialOrientation: OrientationMode = OrientationMode.AUTO
     ) {
         if (started) return
+        releasing = false
         started = true
         currentQuality = initialQuality
+        orientationMode = initialOrientation
+        lastTargetRotation = when (initialOrientation) {
+            OrientationMode.PORTRAIT -> Surface.ROTATION_0
+            OrientationMode.LANDSCAPE -> Surface.ROTATION_90
+            OrientationMode.AUTO -> Surface.ROTATION_0
+        }
 
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
@@ -189,14 +244,16 @@ class CameraXWebRtcManager(
 
     fun switchToCamera() {
         runOnMain {
-            if (!started) return@runOnMain
+            if (!started || releasing) return@runOnMain
             stopScreenCaptureInternal()
             currentSource = StreamSource.CAMERA
 
             if (cameraTextureHelper == null) {
                 cameraTextureHelper = SurfaceTextureHelper.create("PocketCamCapture", eglBase.eglBaseContext)
                 cameraTextureHelper?.startListening { frame ->
-                    videoSource?.capturerObserver?.onFrameCaptured(frame)
+                    if (!releasing) {
+                        videoSource?.capturerObserver?.onFrameCaptured(frame)
+                    }
                 }
             }
 
@@ -206,37 +263,47 @@ class CameraXWebRtcManager(
                 renderer.setMirror(currentLens == CameraLens.FRONT)
             }
 
-            if (orientationListener == null) {
-                orientationListener = object : OrientationEventListener(context.applicationContext) {
-                    override fun onOrientationChanged(orientation: Int) {
-                        if (orientation == ORIENTATION_UNKNOWN) return
-                        val rotation = when {
-                            orientation >= 315 || orientation < 45 -> Surface.ROTATION_0
-                            orientation in 45..134 -> Surface.ROTATION_270
-                            orientation in 135..224 -> Surface.ROTATION_180
-                            else -> Surface.ROTATION_90
-                        }
-                        if (rotation != lastTargetRotation) {
-                            lastTargetRotation = rotation
-                            runOnMain {
-                                activePreview?.targetRotation = rotation
+            ensureOrientationListener()
+            bindCamera()
+        }
+    }
+
+    private fun ensureOrientationListener() {
+        if (orientationListener == null) {
+            orientationListener = object : OrientationEventListener(context.applicationContext) {
+                override fun onOrientationChanged(orientation: Int) {
+                    if (orientation == ORIENTATION_UNKNOWN || orientationMode != OrientationMode.AUTO) {
+                        return
+                    }
+                    // Use generous hysteresis bands around 45/135/225/315 so flat/tabletop resting never flickers
+                    val candidate: Int? = when {
+                        orientation >= 337 || orientation < 23 -> Surface.ROTATION_0
+                        orientation in 67..113 -> Surface.ROTATION_270
+                        orientation in 157..203 -> Surface.ROTATION_180
+                        orientation in 247..293 -> Surface.ROTATION_90
+                        else -> null
+                    }
+                    if (candidate != null && candidate != lastTargetRotation) {
+                        lastTargetRotation = candidate
+                        runOnMain {
+                            if (orientationMode == OrientationMode.AUTO) {
+                                activePreview?.targetRotation = candidate
                             }
                         }
                     }
-                }.apply {
-                    if (canDetectOrientation()) enable()
                 }
-            } else {
-                orientationListener?.let { if (it.canDetectOrientation()) it.enable() }
             }
-
-            bindCamera()
+        }
+        if (orientationMode == OrientationMode.AUTO) {
+            orientationListener?.let { if (it.canDetectOrientation()) it.enable() }
+        } else {
+            orientationListener?.disable()
         }
     }
 
     fun switchToScreen(projectionData: Intent) {
         runOnMain {
-            if (!started) return@runOnMain
+            if (!started || releasing) return@runOnMain
             stopCameraCaptureInternal()
             stopScreenCaptureInternal()
 
@@ -246,6 +313,9 @@ class CameraXWebRtcManager(
             minZoom = 1.0f
             maxZoom = 1.0f
             zoomRatio = 1.0f
+            exposureIndex = 0
+            minExposure = 0
+            maxExposure = 0
 
             attachedRenderer?.let { localVideoTrack?.removeSink(it) }
 
@@ -360,12 +430,13 @@ class CameraXWebRtcManager(
             if (credential.isNotBlank()) builder.setPassword(credential)
             parsed.add(builder.createIceServer())
         }
-        if (parsed.isNotEmpty()) {
-            iceServers = parsed
+        if (parsed.isNotEmpty() || customIceServers.isNotEmpty()) {
+            iceServers = (parsed + customIceServers).ifEmpty { iceServers }
         }
     }
 
     fun attachLocalRenderer(renderer: SurfaceViewRenderer) {
+        if (releasing) return
         if (attachedRenderer === renderer) {
             if (currentSource == StreamSource.CAMERA) {
                 localVideoTrack?.removeSink(renderer)
@@ -388,58 +459,104 @@ class CameraXWebRtcManager(
         }
     }
 
+    private fun executeCameraSurfaceTask(action: Runnable) {
+        if (!releasing && !cameraExecutor.isShutdown) {
+            try {
+                cameraExecutor.execute(action)
+                return
+            } catch (_: Exception) {
+            }
+        }
+        action.run()
+    }
+
+    private fun buildPreviewUseCase(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        quality: VideoQualityPreset,
+        useCamera2Tuning: Boolean
+    ): Preview {
+        val resolutionSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    Size(quality.targetWidth, quality.targetHeight),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                )
+            )
+            .build()
+
+        val previewBuilder = Preview.Builder()
+            .setResolutionSelector(resolutionSelector)
+            .setTargetRotation(lastTargetRotation)
+        if (useCamera2Tuning) {
+            applyCamera2QualityOptions(previewBuilder, provider, selector, quality)
+        }
+        val preview = previewBuilder.build()
+        preview.setSurfaceProvider(ContextCompat.getMainExecutor(context)) { request ->
+            val helper = cameraTextureHelper
+            if (helper == null || releasing) {
+                request.willNotProvideSurface()
+                return@setSurfaceProvider
+            }
+            val size = request.resolution
+            helper.setTextureSize(size.width, size.height)
+            request.setTransformationInfoListener(cameraExecutor) { info ->
+                helper.setFrameRotation(info.rotationDegrees)
+            }
+            val surface = Surface(helper.surfaceTexture)
+            request.provideSurface(surface, { r -> executeCameraSurfaceTask(r) }) {
+                surface.release()
+            }
+        }
+        return preview
+    }
+
+    private fun bindPreviewWithFallback(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        quality: VideoQualityPreset
+    ): Pair<Camera, Preview> {
+        val attempts = listOf(
+            quality to true,
+            quality to false,
+            VideoQualityPreset.HD_720 to false
+        ).distinct()
+
+        var lastException: Exception? = null
+        for ((preset, withCamera2Tuning) in attempts) {
+            try {
+                val preview = buildPreviewUseCase(provider, selector, preset, withCamera2Tuning)
+                provider.unbindAll()
+                val cam = provider.bindToLifecycle(lifecycleOwner, selector, preview)
+                return cam to preview
+            } catch (e: Exception) {
+                Log.w(
+                    "PocketCamWebRTC",
+                    "Camera bind attempt (${preset.id}, camera2=$withCamera2Tuning) failed: ${e.message}"
+                )
+                lastException = e
+            }
+        }
+        throw lastException ?: IllegalStateException("Camera binding failed")
+    }
+
     private fun bindCamera() {
-        if (!started || currentSource != StreamSource.CAMERA) return
+        if (!started || releasing || currentSource != StreamSource.CAMERA) return
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener({
-            if (!started || currentSource != StreamSource.CAMERA) return@addListener
+            if (!started || releasing || currentSource != StreamSource.CAMERA) return@addListener
             try {
                 val provider = providerFuture.get()
                 cameraProvider = provider
-                val quality = currentQuality
-
                 val selector = if (currentLens == CameraLens.BACK) {
                     CameraSelector.DEFAULT_BACK_CAMERA
                 } else {
                     CameraSelector.DEFAULT_FRONT_CAMERA
                 }
 
-                val resolutionSelector = ResolutionSelector.Builder()
-                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
-                    .setResolutionStrategy(
-                        ResolutionStrategy(
-                            Size(quality.targetWidth, quality.targetHeight),
-                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                        )
-                    )
-                    .build()
-
-                val previewBuilder = Preview.Builder()
-                    .setResolutionSelector(resolutionSelector)
-                    .setTargetRotation(lastTargetRotation)
-                applyCamera2QualityOptions(previewBuilder, provider, selector, quality)
-                val preview = previewBuilder.build()
+                val (camera, preview) = bindPreviewWithFallback(provider, selector, currentQuality)
                 activePreview = preview
-
-                preview.setSurfaceProvider(ContextCompat.getMainExecutor(context)) { request ->
-                    val helper = cameraTextureHelper
-                    if (helper == null) {
-                        request.willNotProvideSurface()
-                        return@setSurfaceProvider
-                    }
-                    val size = request.resolution
-                    helper.setTextureSize(size.width, size.height)
-                    request.setTransformationInfoListener(cameraExecutor) { info ->
-                        helper.setFrameRotation(info.rotationDegrees)
-                    }
-                    val surface = Surface(helper.surfaceTexture)
-                    request.provideSurface(surface, cameraExecutor) {
-                        surface.release()
-                    }
-                }
-
-                provider.unbindAll()
-                val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview)
                 activeCamera = camera
 
                 hasFlash = camera.cameraInfo.hasFlashUnit()
@@ -453,6 +570,21 @@ class CameraXWebRtcManager(
                 minZoom = zoomState?.minZoomRatio ?: 1.0f
                 maxZoom = zoomState?.maxZoomRatio ?: 4.0f
                 zoomRatio = (zoomState?.zoomRatio ?: 1.0f).coerceIn(minZoom, maxZoom)
+
+                val expState = camera.cameraInfo.exposureState
+                if (expState.isExposureCompensationSupported) {
+                    val range = expState.exposureCompensationRange
+                    minExposure = range.lower
+                    maxExposure = range.upper
+                    exposureIndex = exposureIndex.coerceIn(minExposure, maxExposure)
+                    if (exposureIndex != 0) {
+                        camera.cameraControl.setExposureCompensationIndex(exposureIndex)
+                    }
+                } else {
+                    minExposure = 0
+                    maxExposure = 0
+                    exposureIndex = 0
+                }
 
                 attachedRenderer?.setMirror(currentLens == CameraLens.FRONT)
                 notifyCameraState()
@@ -555,17 +687,18 @@ class CameraXWebRtcManager(
 
     fun switchCamera() {
         runOnMain {
-            if (currentSource != StreamSource.CAMERA) return@runOnMain
+            if (!started || releasing || currentSource != StreamSource.CAMERA) return@runOnMain
             currentLens = if (currentLens == CameraLens.BACK) CameraLens.FRONT else CameraLens.BACK
             torchEnabled = false
             zoomRatio = 1.0f
+            exposureIndex = 0
             bindCamera()
         }
     }
 
     fun setTorch(enabled: Boolean) {
         runOnMain {
-            if (currentSource != StreamSource.CAMERA) return@runOnMain
+            if (!started || releasing || currentSource != StreamSource.CAMERA) return@runOnMain
             val cam = activeCamera ?: return@runOnMain
             if (!cam.cameraInfo.hasFlashUnit()) {
                 torchEnabled = false
@@ -580,7 +713,7 @@ class CameraXWebRtcManager(
 
     fun setZoom(ratio: Float) {
         runOnMain {
-            if (currentSource != StreamSource.CAMERA) return@runOnMain
+            if (!started || releasing || currentSource != StreamSource.CAMERA) return@runOnMain
             val cam = activeCamera ?: return@runOnMain
             val clamped = ratio.coerceIn(minZoom, maxZoom)
             zoomRatio = clamped
@@ -589,8 +722,62 @@ class CameraXWebRtcManager(
         }
     }
 
+    fun setExposureIndex(index: Int) {
+        runOnMain {
+            if (!started || releasing || currentSource != StreamSource.CAMERA) return@runOnMain
+            val cam = activeCamera ?: return@runOnMain
+            val expState = cam.cameraInfo.exposureState
+            if (!expState.isExposureCompensationSupported) return@runOnMain
+            val range = expState.exposureCompensationRange
+            minExposure = range.lower
+            maxExposure = range.upper
+            val clamped = index.coerceIn(minExposure, maxExposure)
+            exposureIndex = clamped
+            cam.cameraControl.setExposureCompensationIndex(clamped)
+            notifyCameraState()
+        }
+    }
+
+    fun tapFocus(nx: Float, ny: Float) {
+        runOnMain {
+            if (!started || releasing || currentSource != StreamSource.CAMERA) return@runOnMain
+            val cam = activeCamera ?: return@runOnMain
+            val preview = activePreview ?: return@runOnMain
+            val x = nx.coerceIn(0.02f, 0.98f)
+            val y = ny.coerceIn(0.02f, 0.98f)
+            try {
+                val point = SurfaceOrientedMeteringPointFactory(1f, 1f, preview).createPoint(x, y)
+                val action = FocusMeteringAction.Builder(
+                    point,
+                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                )
+                    .setAutoCancelDuration(4, TimeUnit.SECONDS)
+                    .build()
+                cam.cameraControl.startFocusAndMetering(action)
+            } catch (e: Exception) {
+                Log.w("PocketCamWebRTC", "Tap to focus skipped", e)
+            }
+        }
+    }
+
+    fun setOrientationMode(mode: OrientationMode) {
+        runOnMain {
+            if (releasing) return@runOnMain
+            orientationMode = mode
+            when (mode) {
+                OrientationMode.PORTRAIT -> lastTargetRotation = Surface.ROTATION_0
+                OrientationMode.LANDSCAPE -> lastTargetRotation = Surface.ROTATION_90
+                OrientationMode.AUTO -> Unit
+            }
+            ensureOrientationListener()
+            activePreview?.targetRotation = lastTargetRotation
+            notifyCameraState()
+        }
+    }
+
     fun setMicEnabled(enabled: Boolean) {
         runOnMain {
+            if (releasing) return@runOnMain
             micEnabled = enabled
             localAudioTrack?.setEnabled(enabled)
             notifyCameraState()
@@ -599,6 +786,7 @@ class CameraXWebRtcManager(
 
     fun setVideoQuality(preset: VideoQualityPreset) {
         runOnMain {
+            if (releasing) return@runOnMain
             val changed = preset != currentQuality
             currentQuality = preset
             for (session in peers.values) {
@@ -621,128 +809,258 @@ class CameraXWebRtcManager(
     }
 
     fun hasActiveMediaPeers(): Boolean = peers.values.any { session ->
-        val s = session.peerConnection.iceConnectionState()
-        s == PeerConnection.IceConnectionState.CONNECTED ||
-            s == PeerConnection.IceConnectionState.COMPLETED
+        try {
+            val s = session.peerConnection.iceConnectionState()
+            s == PeerConnection.IceConnectionState.CONNECTED ||
+                s == PeerConnection.IceConnectionState.COMPLETED
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun createOfferForViewer(viewerId: String) {
-        val factory = peerConnectionFactory ?: return
-        val existing = peers[viewerId]
-        if (existing != null) {
-            val state = existing.peerConnection.iceConnectionState()
-            if (state == PeerConnection.IceConnectionState.CONNECTED ||
-                state == PeerConnection.IceConnectionState.COMPLETED
-            ) {
-                callbacks.onViewerDataChannelOpen(viewerId)
-                return
-            }
-        }
-        removeViewer(viewerId)
-
-        val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
-            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-        }
-
-        val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
-            override fun onSignalingChange(newState: PeerConnection.SignalingState?) {}
-            override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
-                if (newState == PeerConnection.IceConnectionState.CONNECTED ||
-                    newState == PeerConnection.IceConnectionState.COMPLETED
+        runOnMain {
+            if (!started || releasing) return@runOnMain
+            val factory = peerConnectionFactory ?: return@runOnMain
+            val existing = peers[viewerId]
+            if (existing != null) {
+                val state = existing.peerConnection.iceConnectionState()
+                if (state == PeerConnection.IceConnectionState.CONNECTED ||
+                    state == PeerConnection.IceConnectionState.COMPLETED
                 ) {
-                    val q = currentQuality
+                    renegotiateForViewerInternal(viewerId, iceRestart = false)
+                    callbacks.onViewerDataChannelOpen(viewerId)
+                    return@runOnMain
+                }
+            }
+            removeViewerInternal(viewerId)
+
+            val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
+                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            }
+
+            val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
+                override fun onSignalingChange(newState: PeerConnection.SignalingState?) {}
+                override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
+                    mainHandler.post {
+                        if (releasing) return@post
+                        val session = peers[viewerId] ?: return@post
+                        session.pendingDisconnectCheck?.let {
+                            mainHandler.removeCallbacks(it)
+                            session.pendingDisconnectCheck = null
+                        }
+                        when (newState) {
+                            PeerConnection.IceConnectionState.CONNECTED,
+                            PeerConnection.IceConnectionState.COMPLETED -> {
+                                session.iceRestartAttempted = false
+                                val q = currentQuality
+                                try {
+                                    session.peerConnection.setBitrate(
+                                        q.minBitrateBps,
+                                        q.startBitrateBps,
+                                        q.maxBitrateBps
+                                    )
+                                } catch (_: Exception) {
+                                }
+                            }
+                            PeerConnection.IceConnectionState.DISCONNECTED -> {
+                                val check = Runnable {
+                                    if (!releasing && !session.iceRestartAttempted) {
+                                        val cur = peers[viewerId]?.peerConnection?.iceConnectionState()
+                                        if (cur == PeerConnection.IceConnectionState.DISCONNECTED) {
+                                            session.iceRestartAttempted = true
+                                            renegotiateForViewerInternal(viewerId, iceRestart = true)
+                                        }
+                                    }
+                                }
+                                session.pendingDisconnectCheck = check
+                                mainHandler.postDelayed(check, 4000)
+                            }
+                            PeerConnection.IceConnectionState.FAILED -> {
+                                if (!session.iceRestartAttempted) {
+                                    session.iceRestartAttempted = true
+                                    renegotiateForViewerInternal(viewerId, iceRestart = true)
+                                } else {
+                                    removeViewerInternal(viewerId)
+                                }
+                            }
+                            PeerConnection.IceConnectionState.CLOSED -> {
+                                removeViewerInternal(viewerId)
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
+                override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+                override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) {}
+                override fun onIceCandidate(candidate: IceCandidate?) {
+                    candidate ?: return
+                    if (releasing) return
+                    val payload = JSONObject()
+                        .put("candidate", candidate.sdp)
+                        .put("sdpMid", candidate.sdpMid)
+                        .put("sdpMLineIndex", candidate.sdpMLineIndex)
+                    callbacks.onSendSignal(viewerId, payload)
+                }
+                override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+                override fun onAddStream(stream: MediaStream?) {}
+                override fun onRemoveStream(stream: MediaStream?) {}
+                override fun onDataChannel(dc: DataChannel?) {}
+                override fun onRenegotiationNeeded() {}
+                override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+                    handleIncomingRemoteTrack(viewerId, receiver?.track())
+                }
+                override fun onTrack(transceiver: RtpTransceiver?) {
+                    handleIncomingRemoteTrack(viewerId, transceiver?.receiver?.track())
+                }
+            }) ?: return@runOnMain
+
+            localVideoTrack?.let { pc.addTrack(it, listOf("pocketcam-stream")) }
+            localAudioTrack?.let { pc.addTrack(it, listOf("pocketcam-stream")) }
+            applyVideoSenderParameters(pc, currentQuality)
+
+            val dc = pc.createDataChannel("controls", DataChannel.Init().apply { ordered = true })
+            dc.registerObserver(object : DataChannel.Observer {
+                override fun onBufferedAmountChange(previousAmount: Long) {}
+                override fun onStateChange() {
+                    if (releasing) return
+                    if (dc.state() == DataChannel.State.OPEN) {
+                        callbacks.onViewerDataChannelOpen(viewerId)
+                    }
+                }
+                override fun onMessage(buffer: DataChannel.Buffer?) {
+                    buffer ?: return
+                    if (releasing) return
+                    val bytes = ByteArray(buffer.data.remaining())
+                    buffer.data.get(bytes)
+                    val text = String(bytes, Charsets.UTF_8)
                     try {
-                        peers[viewerId]?.peerConnection?.setBitrate(
-                            q.minBitrateBps,
-                            q.startBitrateBps,
-                            q.maxBitrateBps
-                        )
+                        callbacks.onRemoteControlCommand(viewerId, JSONObject(text))
                     } catch (_: Exception) {
                     }
-                } else if (newState == PeerConnection.IceConnectionState.FAILED ||
-                    newState == PeerConnection.IceConnectionState.CLOSED
-                ) {
-                    removeViewer(viewerId)
                 }
-            }
-            override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-            override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) {}
-            override fun onIceCandidate(candidate: IceCandidate?) {
-                candidate ?: return
-                val payload = JSONObject()
-                    .put("candidate", candidate.sdp)
-                    .put("sdpMid", candidate.sdpMid)
-                    .put("sdpMLineIndex", candidate.sdpMLineIndex)
-                callbacks.onSendSignal(viewerId, payload)
-            }
-            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
-            override fun onAddStream(stream: MediaStream?) {}
-            override fun onRemoveStream(stream: MediaStream?) {}
-            override fun onDataChannel(dc: DataChannel?) {}
-            override fun onRenegotiationNeeded() {}
-            override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {}
-            override fun onTrack(transceiver: RtpTransceiver?) {}
-        }) ?: return
+            })
 
-        localVideoTrack?.let { track ->
-            pc.addTrack(track, listOf("pocketcam-stream"))
+            val session = PeerSession(viewerId, pc, dc)
+            peers[viewerId] = session
+            createAndSendOffer(session, iceRestart = false)
         }
-        localAudioTrack?.let { pc.addTrack(it, listOf("pocketcam-stream")) }
-        applyVideoSenderParameters(pc, currentQuality)
+    }
 
-        val dc = pc.createDataChannel("controls", DataChannel.Init().apply { ordered = true })
-        dc.registerObserver(object : DataChannel.Observer {
-            override fun onBufferedAmountChange(previousAmount: Long) {}
-            override fun onStateChange() {
-                if (dc.state() == DataChannel.State.OPEN) {
-                    callbacks.onViewerDataChannelOpen(viewerId)
-                }
+    fun renegotiateForViewer(viewerId: String, iceRestart: Boolean = false) {
+        runOnMain {
+            renegotiateForViewerInternal(viewerId, iceRestart)
+        }
+    }
+
+    private fun renegotiateForViewerInternal(viewerId: String, iceRestart: Boolean) {
+        if (!started || releasing) return
+        val session = peers[viewerId] ?: return
+        createAndSendOffer(session, iceRestart)
+    }
+
+    private fun createAndSendOffer(session: PeerSession, iceRestart: Boolean) {
+        val pc = session.peerConnection
+        val offerConstraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+            if (iceRestart) {
+                mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
             }
-            override fun onMessage(buffer: DataChannel.Buffer?) {
-                buffer ?: return
-                val bytes = ByteArray(buffer.data.remaining())
-                buffer.data.get(bytes)
-                val text = String(bytes, Charsets.UTF_8)
-                try {
-                    callbacks.onRemoteControlCommand(viewerId, JSONObject(text))
-                } catch (_: Exception) {
-                }
-            }
-        })
-
-        val session = PeerSession(viewerId, pc, dc)
-        peers[viewerId] = session
-
-        val offerConstraints = MediaConstraints()
+        }
         val offerQuality = currentQuality
         pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription?) {
                 sdp ?: return
                 val tunedDescription = SdpMediaOptimizer.optimizeOfferSdp(sdp.description, offerQuality)
                 val tunedSdp = SessionDescription(sdp.type, tunedDescription)
-                pc.setLocalDescription(object : SimpleSdpObserver() {
-                    override fun onSetSuccess() {
-                        val payload = JSONObject()
-                            .put("sdpType", "offer")
-                            .put("sdp", tunedSdp.description)
-                        callbacks.onSendSignal(viewerId, payload)
-                    }
+                mainHandler.post {
+                    if (releasing || peers[session.viewerId] !== session) return@post
+                    pc.setLocalDescription(object : SimpleSdpObserver() {
+                        override fun onSetSuccess() {
+                            val payload = JSONObject()
+                                .put("sdpType", "offer")
+                                .put("sdp", tunedSdp.description)
+                            callbacks.onSendSignal(session.viewerId, payload)
+                        }
 
-                    override fun onSetFailure(error: String?) {
-                        Log.w("PocketCamWebRTC", "Optimized SDP rejected ($error), falling back to default SDP")
-                        pc.setLocalDescription(object : SimpleSdpObserver() {
-                            override fun onSetSuccess() {
-                                val payload = JSONObject()
-                                    .put("sdpType", "offer")
-                                    .put("sdp", sdp.description)
-                                callbacks.onSendSignal(viewerId, payload)
+                        override fun onSetFailure(error: String?) {
+                            Log.w("PocketCamWebRTC", "Optimized SDP rejected ($error), falling back to default SDP")
+                            mainHandler.post {
+                                if (releasing || peers[session.viewerId] !== session) return@post
+                                pc.setLocalDescription(object : SimpleSdpObserver() {
+                                    override fun onSetSuccess() {
+                                        val payload = JSONObject()
+                                            .put("sdpType", "offer")
+                                            .put("sdp", sdp.description)
+                                        callbacks.onSendSignal(session.viewerId, payload)
+                                    }
+                                }, sdp)
                             }
-                        }, sdp)
-                    }
-                }, tunedSdp)
+                        }
+                    }, tunedSdp)
+                }
             }
         }, offerConstraints)
+    }
+
+    private fun handleIncomingRemoteTrack(viewerId: String, track: org.webrtc.MediaStreamTrack?) {
+        val remoteAudio = track as? AudioTrack ?: return
+        mainHandler.post {
+            if (releasing) return@post
+            val session = peers[viewerId] ?: return@post
+            session.remoteAudioTrack = remoteAudio
+            try {
+                remoteAudio.setEnabled(session.talkbackRequested)
+                remoteAudio.setVolume(if (session.talkbackRequested) 1.0 else 0.0)
+            } catch (_: Exception) {
+            }
+            updateTalkbackAudioRouting()
+        }
+    }
+
+    fun setViewerTalkback(viewerId: String, enabled: Boolean) {
+        runOnMain {
+            if (releasing) return@runOnMain
+            val session = peers[viewerId] ?: return@runOnMain
+            session.talkbackRequested = enabled
+            session.remoteAudioTrack?.let { track ->
+                try {
+                    track.setEnabled(enabled)
+                    track.setVolume(if (enabled) 1.0 else 0.0)
+                } catch (_: Exception) {
+                }
+            }
+            updateTalkbackAudioRouting()
+        }
+    }
+
+    private fun updateTalkbackAudioRouting() {
+        val anyActiveTalkback = peers.values.any { it.talkbackRequested }
+        enableSpeakerRouting(anyActiveTalkback)
+        notifyCameraState()
+    }
+
+    private fun enableSpeakerRouting(enable: Boolean) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        try {
+            if (enable && !talkbackRouted) {
+                savedAudioMode = am.mode
+                @Suppress("DEPRECATION")
+                savedSpeakerphoneOn = am.isSpeakerphoneOn
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = true
+                talkbackRouted = true
+            } else if (!enable && talkbackRouted) {
+                am.mode = savedAudioMode
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = savedSpeakerphoneOn
+                talkbackRouted = false
+            }
+        } catch (e: Exception) {
+            Log.w("PocketCamWebRTC", "Audio routing update failed", e)
+        }
     }
 
     private fun applyVideoSenderParameters(pc: PeerConnection, preset: VideoQualityPreset) {
@@ -773,31 +1091,39 @@ class CameraXWebRtcManager(
     }
 
     fun handleViewerSignal(viewerId: String, payload: JSONObject) {
-        val session = peers[viewerId] ?: return
-        val sdpType = payload.optString("sdpType")
-        if (sdpType == "answer") {
-            val sdp = payload.optString("sdp")
-            val desc = SessionDescription(SessionDescription.Type.ANSWER, sdp)
-            session.peerConnection.setRemoteDescription(object : SimpleSdpObserver() {
-                override fun onSetSuccess() {
-                    synchronized(session) {
-                        session.remoteDescSet = true
-                        for (cand in session.pendingIce) {
-                            session.peerConnection.addIceCandidate(cand)
+        runOnMain {
+            if (!started || releasing) return@runOnMain
+            val session = peers[viewerId] ?: return@runOnMain
+            val sdpType = payload.optString("sdpType")
+            if (sdpType == "answer") {
+                val sdp = payload.optString("sdp")
+                val desc = SessionDescription(SessionDescription.Type.ANSWER, sdp)
+                session.peerConnection.setRemoteDescription(object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        mainHandler.post {
+                            if (releasing || peers[viewerId] !== session) return@post
+                            session.remoteDescSet = true
+                            for (cand in session.pendingIce) {
+                                try {
+                                    session.peerConnection.addIceCandidate(cand)
+                                } catch (_: Exception) {
+                                }
+                            }
+                            session.pendingIce.clear()
                         }
-                        session.pendingIce.clear()
                     }
-                }
-            }, desc)
-        } else if (payload.has("candidate")) {
-            val cand = IceCandidate(
-                payload.optString("sdpMid"),
-                payload.optInt("sdpMLineIndex"),
-                payload.optString("candidate")
-            )
-            synchronized(session) {
+                }, desc)
+            } else if (payload.has("candidate")) {
+                val cand = IceCandidate(
+                    payload.optString("sdpMid"),
+                    payload.optInt("sdpMLineIndex"),
+                    payload.optString("candidate")
+                )
                 if (session.remoteDescSet) {
-                    session.peerConnection.addIceCandidate(cand)
+                    try {
+                        session.peerConnection.addIceCandidate(cand)
+                    } catch (_: Exception) {
+                    }
                 } else {
                     session.pendingIce.add(cand)
                 }
@@ -806,24 +1132,50 @@ class CameraXWebRtcManager(
     }
 
     fun sendStatusToViewer(viewerId: String, statusJson: JSONObject): Boolean {
-        val dc = peers[viewerId]?.dataChannel ?: return false
+        if (releasing) return false
+        val session = peers[viewerId] ?: return false
+        val dc = session.dataChannel ?: return false
         if (dc.state() != DataChannel.State.OPEN) return false
         val bytes = statusJson.toString().toByteArray(Charsets.UTF_8)
-        return dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+        runOnMain {
+            if (!releasing && peers[viewerId] === session && dc.state() == DataChannel.State.OPEN) {
+                try {
+                    dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return true
     }
 
     fun broadcastStatusDataChannel(statusJson: JSONObject) {
+        if (releasing) return
         val bytes = statusJson.toString().toByteArray(Charsets.UTF_8)
-        for (session in peers.values) {
-            val dc = session.dataChannel ?: continue
-            if (dc.state() == DataChannel.State.OPEN) {
-                dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+        runOnMain {
+            if (releasing) return@runOnMain
+            for (session in peers.values) {
+                val dc = session.dataChannel ?: continue
+                try {
+                    if (dc.state() == DataChannel.State.OPEN) {
+                        dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+                    }
+                } catch (_: Exception) {
+                }
             }
         }
     }
 
     fun removeViewer(viewerId: String) {
+        runOnMain {
+            removeViewerInternal(viewerId)
+        }
+    }
+
+    private fun removeViewerInternal(viewerId: String) {
         val session = peers.remove(viewerId) ?: return
+        session.pendingDisconnectCheck?.let { mainHandler.removeCallbacks(it) }
+        session.pendingDisconnectCheck = null
+        session.remoteAudioTrack = null
         try {
             session.dataChannel?.close()
             session.dataChannel?.dispose()
@@ -834,9 +1186,13 @@ class CameraXWebRtcManager(
             session.peerConnection.dispose()
         } catch (_: Exception) {
         }
+        if (!releasing) {
+            updateTalkbackAudioRouting()
+        }
     }
 
     private fun notifyCameraState() {
+        if (releasing) return
         callbacks.onCameraStateUpdated(
             source = currentSource,
             lens = currentLens,
@@ -846,17 +1202,23 @@ class CameraXWebRtcManager(
             minZoom = minZoom,
             maxZoom = maxZoom,
             micEnabled = micEnabled,
-            videoQuality = currentQuality
+            videoQuality = currentQuality,
+            orientationMode = orientationMode,
+            exposureIndex = exposureIndex,
+            minExposure = minExposure,
+            maxExposure = maxExposure,
+            talkbackActive = talkbackRouted
         )
     }
 
     fun stopAndRelease() {
+        releasing = true
         started = false
-        for (viewerId in peers.keys.toList()) {
-            removeViewer(viewerId)
-        }
-
         runOnMain {
+            for (viewerId in peers.keys.toList()) {
+                removeViewerInternal(viewerId)
+            }
+            enableSpeakerRouting(false)
             stopCameraCaptureInternal()
             stopScreenCaptureInternal()
             orientationListener = null
@@ -864,21 +1226,39 @@ class CameraXWebRtcManager(
             attachedRenderer?.let { localVideoTrack?.removeSink(it) }
             attachedRenderer = null
 
-            localVideoTrack?.dispose()
+            try {
+                localVideoTrack?.dispose()
+            } catch (_: Exception) {
+            }
             localVideoTrack = null
-            localAudioTrack?.dispose()
+            try {
+                localAudioTrack?.dispose()
+            } catch (_: Exception) {
+            }
             localAudioTrack = null
-            videoSource?.dispose()
+            try {
+                videoSource?.dispose()
+            } catch (_: Exception) {
+            }
             videoSource = null
-            audioSource?.dispose()
+            try {
+                audioSource?.dispose()
+            } catch (_: Exception) {
+            }
             audioSource = null
-            peerConnectionFactory?.dispose()
+            try {
+                peerConnectionFactory?.dispose()
+            } catch (_: Exception) {
+            }
             peerConnectionFactory = null
             try {
                 eglBase.release()
             } catch (_: Exception) {
             }
-            cameraExecutor.shutdown()
+            try {
+                cameraExecutor.shutdown()
+            } catch (_: Exception) {
+            }
         }
     }
 

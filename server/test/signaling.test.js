@@ -85,10 +85,13 @@ async function run() {
     assert.strictEqual(healthRes.status, 200);
     const healthJson = await healthRes.json();
     assert.strictEqual(healthJson.ok, true);
+    assert.strictEqual(healthJson.persistent, false);
+    assert.strictEqual(healthJson.hasTurn, true);
 
     const iceRes = await fetch(`http://127.0.0.1:${port}/api/ice-config`);
     assert.strictEqual(iceRes.status, 200);
     const iceJson = await iceRes.json();
+    assert.strictEqual(iceJson.hasTurn, true);
     assert.ok(Array.isArray(iceJson.iceServers) && iceJson.iceServers.length === 2);
     assert.deepStrictEqual(iceJson.iceServers[1].urls, [
       'turn:free.expressturn.com:3478',
@@ -241,6 +244,7 @@ async function run() {
     aliceDash.send(JSON.stringify({ type: 'subscribe_dashboard', authToken: userA.token }));
     const dashSnap = await dashSnapPromise;
     assert.strictEqual(dashSnap.devices.length, 2);
+    assert.ok(dashSnap.diagnostics && dashSnap.diagnostics.hasTurn === true);
     assert.ok(dashSnap.devices.every((d) => d.roomId.startsWith('dev-alice-')));
     assert.ok(dashSnap.devices.every((d) => d.online === true));
 
@@ -290,6 +294,8 @@ async function run() {
     assert.strictEqual(meRes.status, 200);
     const meJson = await meRes.json();
     assert.strictEqual(meJson.user.username, 'alice');
+    assert.strictEqual(meJson.diagnostics.persistent, false);
+    assert.strictEqual(meJson.diagnostics.hasTurn, true);
 
     const devRes = await fetch(`http://127.0.0.1:${port}/api/devices`, {
       headers: { Authorization: `Bearer ${userA.token}` },
@@ -315,12 +321,46 @@ async function run() {
     );
     await regAgain;
 
+    // Broadcast updated status and verify viewer receives cached latestStatus + /api/devices reflects it
+    reconnectCam.send(
+      JSON.stringify({
+        type: 'control',
+        payload: {
+          action: 'status',
+          quality: 'hd_720',
+          orientationMode: 'portrait',
+          exposureIndex: 2,
+          talkbackSupported: true,
+        },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 150));
+
     const devResAfter = await fetch(`http://127.0.0.1:${port}/api/devices`, {
       headers: { Authorization: `Bearer ${userA.token}` },
     });
     const devAfterJson = await devResAfter.json();
     const kitchen = devAfterJson.devices.find((d) => d.deviceId === 'dev_alice_01');
     assert.strictEqual(kitchen.online, true);
+    assert.strictEqual(kitchen.quality, 'hd_720');
+    assert.strictEqual(kitchen.orientationMode, 'portrait');
+    assert.strictEqual(kitchen.exposure, 2);
+    assert.strictEqual(kitchen.talkbackSupported, true);
+
+    const statusViewer = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+    await new Promise((r) => statusViewer.once('open', r));
+    const joinedWithStatus = waitForMessage(statusViewer, (m) => m.type === 'joined');
+    statusViewer.send(
+      JSON.stringify({
+        type: 'join_viewer',
+        roomId: 'dev-alice-01',
+        authToken: userA.token,
+      })
+    );
+    const joinedPayload = await joinedWithStatus;
+    assert.strictEqual(joinedPayload.latestStatus.quality, 'hd_720');
+    assert.strictEqual(joinedPayload.latestStatus.orientationMode, 'portrait');
+    statusViewer.close();
 
     reconnectCam.close();
     console.log('ALL SIGNALING TESTS PASSED');

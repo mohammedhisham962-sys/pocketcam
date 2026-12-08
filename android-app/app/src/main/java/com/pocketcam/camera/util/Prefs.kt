@@ -2,6 +2,7 @@ package com.pocketcam.camera.util
 
 import android.content.Context
 import android.os.Build
+import com.pocketcam.camera.model.OrientationMode
 import com.pocketcam.camera.model.VideoQualityPreset
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -20,9 +21,14 @@ object Prefs {
     private const val KEY_AUTH_TOKEN = "auth_token"
     private const val KEY_AUTH_USERNAME = "auth_username"
     private const val KEY_DEVICE_ID = "device_id"
+    private const val KEY_DEVICE_ACCOUNT = "device_account"
     private const val KEY_DEVICE_LABEL = "device_label"
     private const val KEY_AUTO_START = "auto_start"
     private const val KEY_VIDEO_QUALITY = "video_quality"
+    private const val KEY_ORIENTATION_MODE = "orientation_mode"
+    private const val KEY_TURN_URL = "custom_turn_url"
+    private const val KEY_TURN_USER = "custom_turn_user"
+    private const val KEY_TURN_PASS = "custom_turn_pass"
 
     private val random = SecureRandom()
 
@@ -101,6 +107,22 @@ object Prefs {
         return id
     }
 
+    private fun rotateIdentityForNewAccount(context: Context, cleanUsername: String) {
+        val sp = prefs(context)
+        val prevOwner = sp.getString(KEY_DEVICE_ACCOUNT, "")?.trim().orEmpty()
+        if (prevOwner.isNotBlank() && !prevOwner.equals(cleanUsername, ignoreCase = true)) {
+            val newDeviceId = "dev_" + UUID.randomUUID().toString().replace("-", "").take(12)
+            val newRoomId = generateRoomId()
+            sp.edit()
+                .putString(KEY_DEVICE_ID, newDeviceId)
+                .putString(KEY_ROOM_ID, newRoomId)
+                .putString(KEY_DEVICE_ACCOUNT, cleanUsername)
+                .apply()
+        } else if (prevOwner.isBlank()) {
+            sp.edit().putString(KEY_DEVICE_ACCOUNT, cleanUsername).apply()
+        }
+    }
+
     fun getDeviceLabel(context: Context): String {
         val saved = prefs(context).getString(KEY_DEVICE_LABEL, null)
         if (!saved.isNullOrBlank()) return saved
@@ -118,9 +140,11 @@ object Prefs {
         prefs(context).getString(KEY_AUTH_USERNAME, "") ?: ""
 
     fun saveAuthSession(context: Context, token: String, username: String) {
+        val cleanUser = username.trim()
+        rotateIdentityForNewAccount(context, cleanUser)
         prefs(context).edit()
             .putString(KEY_AUTH_TOKEN, token.trim())
-            .putString(KEY_AUTH_USERNAME, username.trim())
+            .putString(KEY_AUTH_USERNAME, cleanUser)
             .apply()
     }
 
@@ -143,6 +167,30 @@ object Prefs {
 
     fun setVideoQuality(context: Context, preset: VideoQualityPreset) {
         prefs(context).edit().putString(KEY_VIDEO_QUALITY, preset.id).apply()
+    }
+
+    fun getOrientationMode(context: Context): OrientationMode =
+        OrientationMode.fromId(prefs(context).getString(KEY_ORIENTATION_MODE, null))
+
+    fun setOrientationMode(context: Context, mode: OrientationMode) {
+        prefs(context).edit().putString(KEY_ORIENTATION_MODE, mode.id).apply()
+    }
+
+    fun getCustomTurnUrl(context: Context): String =
+        prefs(context).getString(KEY_TURN_URL, "") ?: ""
+
+    fun getCustomTurnUsername(context: Context): String =
+        prefs(context).getString(KEY_TURN_USER, "") ?: ""
+
+    fun getCustomTurnPassword(context: Context): String =
+        prefs(context).getString(KEY_TURN_PASS, "") ?: ""
+
+    fun setCustomTurnConfig(context: Context, url: String, username: String, password: String) {
+        prefs(context).edit()
+            .putString(KEY_TURN_URL, url.trim())
+            .putString(KEY_TURN_USER, username.trim())
+            .putString(KEY_TURN_PASS, password.trim())
+            .apply()
     }
 
     fun sha256Hex(input: String): String {

@@ -302,7 +302,8 @@ html, body {
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
-  max-height: 70dvh;
+  max-height: 76dvh;
+  margin: 0 auto;
   background: #04070d;
   border-radius: var(--radius);
   border: 1px solid var(--border);
@@ -310,6 +311,11 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
+  transition: aspect-ratio 0.2s ease;
+}
+
+.video-frame.portrait-fit {
+  max-width: min(100%, 480px);
 }
 
 .video-frame video {
@@ -458,6 +464,12 @@ html, body {
   border-color: rgba(96, 165, 250, 0.6);
 }
 
+.ctrl-btn.recording {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(248, 113, 113, 0.8);
+  color: #fecaca;
+}
+
 .ctrl-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -537,6 +549,63 @@ html, body {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.diag-section {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diag-bar {
+  font-size: 0.78rem;
+  line-height: 1.4;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.diag-bar.warn {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+}
+
+.diag-bar.ok {
+  background: rgba(34, 197, 94, 0.11);
+  border-color: rgba(34, 197, 94, 0.32);
+  color: #86efac;
+}
+
+.turn-settings summary {
+  font-size: 0.8rem;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  padding: 4px 0;
+}
+
+.turn-form {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.turn-cred-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.turn-actions {
+  display: flex;
+  gap: 8px;
 }
 
 .video-frame.touch-active {

@@ -76,6 +76,7 @@
   const STORAGE_ROOMS_KEY = 'pocketcam_saved_rooms_v1';
   const STORAGE_AUTH_TOKEN = 'pocketcam_auth_token';
   const STORAGE_AUTH_USER = 'pocketcam_auth_user';
+  const STORAGE_CUSTOM_TURN = 'pocketcam_custom_turn_v1';
 
   const els = {
     statusDot: document.getElementById('statusDot'),
@@ -125,14 +126,20 @@
     remoteVideo: document.getElementById('remoteVideo'),
     liveChip: document.getElementById('liveChip'),
     liveLabel: document.getElementById('liveLabel'),
+    iceRouteChip: document.getElementById('iceRouteChip'),
     telemetryChip: document.getElementById('telemetryChip'),
     lensChip: document.getElementById('lensChip'),
     waitingBanner: document.getElementById('waitingBanner'),
+    waitingSpinner: document.getElementById('waitingSpinner'),
     waitingText: document.getElementById('waitingText'),
+    singleReconnectBtn: document.getElementById('singleReconnectBtn'),
     unmuteFloatingBtn: document.getElementById('unmuteFloatingBtn'),
     speakerBtn: document.getElementById('speakerBtn'),
     speakerIcon: document.getElementById('speakerIcon'),
     speakerLabel: document.getElementById('speakerLabel'),
+    talkBtn: document.getElementById('talkBtn'),
+    talkIcon: document.getElementById('talkIcon'),
+    talkLabel: document.getElementById('talkLabel'),
     micBtn: document.getElementById('micBtn'),
     micIcon: document.getElementById('micIcon'),
     micLabel: document.getElementById('micLabel'),
@@ -141,13 +148,28 @@
     torchLabel: document.getElementById('torchLabel'),
     rotateBtn: document.getElementById('rotateBtn'),
     rotateLabel: document.getElementById('rotateLabel'),
+    mirrorBtn: document.getElementById('mirrorBtn'),
     snapshotBtn: document.getElementById('snapshotBtn'),
+    recordBtn: document.getElementById('recordBtn'),
+    recordIcon: document.getElementById('recordIcon'),
+    recordLabel: document.getElementById('recordLabel'),
     fullscreenBtn: document.getElementById('fullscreenBtn'),
     zoomRow: document.getElementById('zoomRow'),
     zoomSlider: document.getElementById('zoomSlider'),
     zoomValue: document.getElementById('zoomValue'),
+    exposureRow: document.getElementById('exposureRow'),
+    exposureSlider: document.getElementById('exposureSlider'),
+    exposureValue: document.getElementById('exposureValue'),
     qualitySelect: document.getElementById('qualitySelect'),
+    orientationSelect: document.getElementById('orientationSelect'),
     qualityStatsInline: document.getElementById('qualityStatsInline'),
+    serverDiagnosticsBar: document.getElementById('serverDiagnosticsBar'),
+    turnSettingsDetails: document.getElementById('turnSettingsDetails'),
+    turnSettingsForm: document.getElementById('turnSettingsForm'),
+    turnUrlInput: document.getElementById('turnUrlInput'),
+    turnUserInput: document.getElementById('turnUserInput'),
+    turnPassInput: document.getElementById('turnPassInput'),
+    clearTurnBtn: document.getElementById('clearTurnBtn'),
     touchRipple: document.getElementById('touchRipple'),
     remoteTouchDock: document.getElementById('remoteTouchDock'),
     remoteTouchHint: document.getElementById('remoteTouchHint'),
@@ -254,25 +276,88 @@
     return `${Math.floor(diffSec / 86400)}d ago`;
   }
 
-  // --- Shared Video Helpers ---
-  function applyElementRotation(containerEl, videoEl, deg) {
+  // --- Shared Video & Network Helpers ---
+  function loadCustomTurnConfig() {
+    try {
+      const raw = localStorage.getItem(STORAGE_CUSTOM_TURN);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && typeof parsed.url === 'string'
+        ? { url: parsed.url.trim(), username: (parsed.username || '').trim(), credential: (parsed.credential || '').trim() }
+        : { url: '', username: '', credential: '' };
+    } catch {
+      return { url: '', username: '', credential: '' };
+    }
+  }
+
+  function saveCustomTurnConfig(cfg) {
+    try {
+      if (cfg && cfg.url) {
+        localStorage.setItem(STORAGE_CUSTOM_TURN, JSON.stringify(cfg));
+      } else {
+        localStorage.removeItem(STORAGE_CUSTOM_TURN);
+      }
+    } catch {}
+  }
+
+  function mergeIceServers(serverIceServers) {
+    const base = Array.isArray(serverIceServers) ? [...serverIceServers] : [];
+    const custom = loadCustomTurnConfig();
+    if (custom.url) {
+      const urls = custom.url
+        .split(/[\s,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => (/^(turn|turns|stun|stuns):/i.test(s) ? s : `turn:${s}`));
+      if (urls.length > 0) {
+        const entry = { urls };
+        if (custom.username) entry.username = custom.username;
+        if (custom.credential) entry.credential = custom.credential;
+        base.push(entry);
+      }
+    }
+    return base;
+  }
+
+  function hasAnyTurnServer(iceList) {
+    return (iceList || []).some((srv) => {
+      const urls = Array.isArray(srv.urls) ? srv.urls : [srv.urls];
+      return urls.some((u) => /^turns?:/i.test(String(u || '')));
+    });
+  }
+
+  function applyElementRotation(containerEl, videoEl, deg, mirrored = false) {
     const rot = ((deg % 360) + 360) % 360;
+    const swap = rot === 90 || rot === 270;
+    const vw = videoEl.videoWidth || 0;
+    const vh = videoEl.videoHeight || 0;
+
+    if (containerEl === els.videoFrame && vw > 0 && vh > 0) {
+      const effW = swap ? vh : vw;
+      const effH = swap ? vw : vh;
+      const isPortrait = effH > effW;
+      containerEl.classList.toggle('portrait-fit', isPortrait);
+      const ratio = Math.max(0.52, Math.min(1.85, effW / effH));
+      containerEl.style.aspectRatio = String(ratio);
+    }
+
     const frameW = containerEl.clientWidth;
     const frameH = containerEl.clientHeight;
-    if ((rot === 90 || rot === 270) && frameW > 0 && frameH > 0) {
+    const mirrorPart = mirrored ? ' scaleX(-1)' : '';
+    if (swap && frameW > 0 && frameH > 0) {
       videoEl.style.width = `${frameH}px`;
       videoEl.style.height = `${frameW}px`;
       videoEl.style.maxWidth = 'none';
       videoEl.style.maxHeight = 'none';
       videoEl.style.flexShrink = '0';
-      videoEl.style.transform = `rotate(${rot}deg)`;
+      videoEl.style.transform = `rotate(${rot}deg)${mirrorPart}`;
     } else {
       videoEl.style.width = '100%';
       videoEl.style.height = '100%';
       videoEl.style.maxWidth = '';
       videoEl.style.maxHeight = '';
       videoEl.style.flexShrink = '';
-      videoEl.style.transform = rot === 180 ? 'rotate(180deg)' : '';
+      const rotPart = rot === 180 ? 'rotate(180deg)' : '';
+      videoEl.style.transform = `${rotPart}${mirrorPart}`.trim();
     }
   }
 
@@ -379,6 +464,7 @@
     roomId,
     pin,
     useAccountToken = false,
+    autoRetryOffline = false,
     videoEl,
     onJoined,
     onAuthError,
@@ -397,9 +483,36 @@
     let pendingIceCandidates = [];
     let heartbeatTimer = null;
     let statsTimer = null;
+    let reconnectTimer = null;
+    let iceRestartTimer = null;
+    let reconnectAttempt = 0;
+    let joinedOnce = false;
+    let iceRestartAttempted = false;
     let lastBytesReceived = 0;
     let lastStatsAt = 0;
+    let localTalkStream = null;
+    let talkbackWanted = false;
     let stopped = false;
+
+    function clearReconnectTimers() {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (iceRestartTimer) {
+        clearTimeout(iceRestartTimer);
+        iceRestartTimer = null;
+      }
+    }
+
+    function stopLocalTalkStream() {
+      if (localTalkStream) {
+        for (const t of localTalkStream.getTracks()) {
+          try { t.stop(); } catch {}
+        }
+        localTalkStream = null;
+      }
+    }
 
     function stopStatsPolling() {
       if (statsTimer) {
@@ -419,9 +532,13 @@
         try {
           const reportMap = await pc.getStats();
           let inbound = null;
+          let activePair = null;
           reportMap.forEach((r) => {
             if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
               inbound = r;
+            }
+            if (r.type === 'candidate-pair' && (r.nominated || r.state === 'succeeded')) {
+              activePair = r;
             }
           });
           if (!inbound) return;
@@ -444,12 +561,22 @@
             }
           }
 
+          let iceRoute = '';
+          if (activePair?.localCandidateId && reportMap.has(activePair.localCandidateId)) {
+            const localCand = reportMap.get(activePair.localCandidateId);
+            const cType = String(localCand?.candidateType || '').toLowerCase();
+            if (cType === 'relay') iceRoute = 'TURN Relay';
+            else if (cType === 'srflx' || cType === 'prflx') iceRoute = 'P2P NAT';
+            else if (cType === 'host') iceRoute = 'Direct LAN';
+          }
+
           onStats?.({
             width: inbound.frameWidth || videoEl.videoWidth || 0,
             height: inbound.frameHeight || videoEl.videoHeight || 0,
             fps: typeof inbound.framesPerSecond === 'number' ? Math.round(inbound.framesPerSecond) : 0,
             bitrateKbps,
             codec,
+            iceRoute,
           });
         } catch {}
       }, 2000);
@@ -457,6 +584,11 @@
 
     function closePeer() {
       stopStatsPolling();
+      if (iceRestartTimer) {
+        clearTimeout(iceRestartTimer);
+        iceRestartTimer = null;
+      }
+      iceRestartAttempted = false;
       remoteDescSet = false;
       pendingIceCandidates = [];
       if (dataChannel) {
@@ -472,6 +604,21 @@
       }
     }
 
+    function closeSocketOnly() {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        try { ws.close(); } catch {}
+        ws = null;
+      }
+    }
+
     function sendControl(payload) {
       if (dataChannel && dataChannel.readyState === 'open') {
         dataChannel.send(JSON.stringify(payload));
@@ -480,12 +627,77 @@
       }
     }
 
+    function scheduleAutoReconnect(message) {
+      if (stopped || reconnectTimer) return;
+      const delayMs = Math.min(8000, 2000 + reconnectAttempt * 1500);
+      reconnectAttempt += 1;
+      onStateMessage?.('connecting', `${message} Retrying in ${(delayMs / 1000).toFixed(0)}s...`, true);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!stopped) {
+          openConnection();
+        }
+      }, delayMs);
+    }
+
+    async function attachTalkTrackToPeer() {
+      if (!pc || !localTalkStream) return;
+      const micTrack = localTalkStream.getAudioTracks()[0];
+      if (!micTrack) return;
+      const audioTransceiver = pc
+        .getTransceivers()
+        .find((t) => t.receiver?.track?.kind === 'audio' || t.sender?.track?.kind === 'audio');
+      if (audioTransceiver) {
+        try {
+          if (audioTransceiver.direction === 'recvonly') {
+            audioTransceiver.direction = 'sendrecv';
+          }
+          await audioTransceiver.sender.replaceTrack(micTrack);
+        } catch {}
+      }
+    }
+
+    async function setTalkbackEnabled(enabled) {
+      talkbackWanted = Boolean(enabled);
+      if (!talkbackWanted) {
+        if (pc) {
+          const audioTransceiver = pc
+            .getTransceivers()
+            .find((t) => t.receiver?.track?.kind === 'audio' || t.sender?.track?.kind === 'audio');
+          if (audioTransceiver) {
+            try {
+              await audioTransceiver.sender.replaceTrack(null);
+              audioTransceiver.direction = 'recvonly';
+            } catch {}
+          }
+        }
+        stopLocalTalkStream();
+        sendControl({ action: 'set_talkback', enabled: false });
+        return false;
+      }
+
+      if (!navigator.mediaDevices?.getUserMedia) {
+        talkbackWanted = false;
+        throw new Error('Microphone access requires HTTPS or localhost.');
+      }
+      if (!localTalkStream) {
+        localTalkStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+      }
+      await attachTalkTrackToPeer();
+      sendControl({ action: 'set_talkback', enabled: true });
+      sendControl({ action: 'renegotiate', iceRestart: false });
+      return true;
+    }
+
     function createPeer(iceServers) {
       closePeer();
+      const mergedIce = mergeIceServers(iceServers);
       try {
-        pc = new RTCPeerConnection({ iceServers: iceServers || [] });
+        pc = new RTCPeerConnection({ iceServers: mergedIce });
       } catch (err) {
-        onStateMessage?.('error', `WebRTC config error: ${err.message}`);
+        onStateMessage?.('error', `WebRTC config error: ${err.message}`, true);
         return;
       }
 
@@ -500,18 +712,26 @@
         } else {
           remoteStream.addTrack(event.track);
         }
-        onStateMessage?.('connecting', 'Connecting video & audio route...');
+        onStateMessage?.('connecting', 'Connecting video & audio route...', false);
         videoEl.play().catch(() => {});
       };
 
-      videoEl.onloadeddata = () => {
+      const notifyLiveAndFit = () => {
         onLive?.();
       };
+      videoEl.onloadeddata = notifyLiveAndFit;
+      videoEl.onloadedmetadata = notifyLiveAndFit;
+      videoEl.onresize = notifyLiveAndFit;
 
       pc.ondatachannel = (event) => {
         if (event.channel.label === 'controls') {
           dataChannel = event.channel;
-          dataChannel.onopen = () => sendControl({ action: 'request_status' });
+          dataChannel.onopen = () => {
+            sendControl({ action: 'request_status' });
+            if (talkbackWanted && localTalkStream) {
+              sendControl({ action: 'set_talkback', enabled: true });
+            }
+          };
           dataChannel.onmessage = (msgEvent) => {
             try {
               const msg = JSON.parse(msgEvent.data);
@@ -539,26 +759,50 @@
       pc.oniceconnectionstatechange = () => {
         const state = pc.iceConnectionState;
         if (state === 'connected' || state === 'completed') {
+          reconnectAttempt = 0;
+          iceRestartAttempted = false;
+          clearReconnectTimers();
           startStatsPolling();
           onLive?.();
         } else if (state === 'checking') {
-          onStateMessage?.('connecting', 'Connecting media route (ICE checking)...');
+          onStateMessage?.('connecting', 'Connecting media route (ICE checking)...', false);
         } else if (state === 'disconnected') {
-          onStateMessage?.('connecting', 'Media route interrupted, reconnecting...');
+          onStateMessage?.('connecting', 'Media route interrupted, attempting recovery...', true);
+          if (!iceRestartTimer) {
+            iceRestartTimer = setTimeout(() => {
+              iceRestartTimer = null;
+              if (!stopped && pc && pc.iceConnectionState === 'disconnected') {
+                sendControl({ action: 'renegotiate', iceRestart: true });
+              }
+            }, 3500);
+          }
         } else if (state === 'failed') {
           stopStatsPolling();
-          onStateMessage?.('error', 'ICE connection failed. Check TURN credentials or firewall.');
+          if (!iceRestartAttempted) {
+            iceRestartAttempted = true;
+            onStateMessage?.('connecting', 'Network changed — restarting WebRTC route...', true);
+            sendControl({ action: 'renegotiate', iceRestart: true });
+          } else {
+            const turnHint = hasAnyTurnServer(mergedIce)
+              ? 'ICE route failed.'
+              : 'Blocked across networks (Add free TURN relay in Settings).';
+            onStateMessage?.('error', turnHint, true);
+            scheduleAutoReconnect(turnHint);
+          }
         }
       };
     }
 
     async function handleSignal(payload) {
       if (payload.sdpType === 'offer') {
-        if (!pc || pc.signalingState === 'closed' || remoteDescSet) {
+        if (!pc || pc.signalingState === 'closed') {
           createPeer(lastIceServers);
         }
         await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: payload.sdp }));
         remoteDescSet = true;
+        if (talkbackWanted && localTalkStream) {
+          await attachTalkTrackToPeer();
+        }
         for (const cand of pendingIceCandidates) {
           try { await pc.addIceCandidate(new RTCIceCandidate(cand)); } catch {}
         }
@@ -587,9 +831,10 @@
       }
     }
 
-    function start() {
-      stopped = false;
-      onStateMessage?.('connecting', 'Connecting to signaling server...');
+    function openConnection() {
+      if (stopped) return;
+      closeSocketOnly();
+      onStateMessage?.('connecting', 'Connecting to signaling server...', false);
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${proto}//${location.host}/ws`);
 
@@ -615,24 +860,37 @@
 
         switch (msg.type) {
           case 'auth_required':
+            clearReconnectTimers();
             onAuthError?.(`"${msg.deviceName || roomId}" requires a PIN to watch.`, true);
             break;
           case 'auth_failed':
+            clearReconnectTimers();
             onAuthError?.(msg.message || 'Incorrect PIN.', false);
             break;
           case 'room_error':
-            onRoomError?.(msg.message || 'Camera is offline.');
+            if (msg.code === 'OFFLINE' && (joinedOnce || autoRetryOffline)) {
+              scheduleAutoReconnect(msg.message || 'Camera is offline.');
+            } else {
+              clearReconnectTimers();
+              onRoomError?.(msg.message || 'Camera is offline.');
+            }
             break;
           case 'joined':
+            joinedOnce = true;
+            reconnectAttempt = 0;
+            clearReconnectTimers();
             lastIceServers = msg.iceServers || [];
             onJoined?.(msg);
+            if (msg.latestStatus) {
+              onCameraStatus?.(msg.latestStatus);
+            }
             createPeer(lastIceServers);
             break;
           case 'signal':
             try {
               await handleSignal(msg.payload);
             } catch (err) {
-              onStateMessage?.('error', `WebRTC handshake error: ${err.message}`);
+              onStateMessage?.('error', `WebRTC handshake error: ${err.message}`, true);
             }
             break;
           case 'control':
@@ -642,36 +900,48 @@
             break;
           case 'camera_offline':
             closePeer();
-            onOffline?.('Camera went offline. Waiting for it to reconnect...');
+            onOffline?.('Camera went offline.');
+            scheduleAutoReconnect('Camera offline.');
             break;
         }
       };
 
       ws.onclose = () => {
-        if (heartbeatTimer) {
-          clearInterval(heartbeatTimer);
-          heartbeatTimer = null;
-        }
+        closeSocketOnly();
         if (!stopped) {
           onOffline?.('Signaling disconnected.');
+          if (joinedOnce || autoRetryOffline) {
+            scheduleAutoReconnect('Server connection dropped.');
+          }
         }
       };
     }
 
-    function stop() {
-      stopped = true;
-      if (heartbeatTimer) {
-        clearInterval(heartbeatTimer);
-        heartbeatTimer = null;
-      }
-      closePeer();
-      if (ws) {
-        try { ws.close(); } catch {}
-        ws = null;
-      }
+    function start() {
+      stopped = false;
+      reconnectAttempt = 0;
+      clearReconnectTimers();
+      openConnection();
     }
 
-    return { start, stop, sendControl };
+    function reconnectNow() {
+      if (stopped) stopped = false;
+      reconnectAttempt = 0;
+      clearReconnectTimers();
+      closePeer();
+      openConnection();
+    }
+
+    function stop() {
+      stopped = true;
+      talkbackWanted = false;
+      clearReconnectTimers();
+      stopLocalTalkStream();
+      closePeer();
+      closeSocketOnly();
+    }
+
+    return { start, reconnectNow, stop, sendControl, setTalkbackEnabled };
   }
 
   // --- Single View State ---
@@ -681,10 +951,17 @@
   let currentLabel = '';
   let currentUsesAccount = false;
   let videoRotation = 0;
+  let videoMirrored = false;
+  let talkbackActive = false;
   let remoteTouchActive = true;
   let pointerStart = null;
   let lastWheelSentAt = 0;
   let zoomDebounceTimer = null;
+  let exposureDebounceTimer = null;
+  let mediaRecorder = null;
+  let recordedChunks = [];
+  let recordTimer = null;
+  let recordStartedAt = 0;
   let cameraState = {
     source: 'camera',
     lens: 'back',
@@ -695,9 +972,135 @@
     maxZoom: 4.0,
     micEnabled: true,
     quality: 'fhd_1080',
+    orientationMode: 'auto',
+    exposureIndex: 0,
+    minExposure: 0,
+    maxExposure: 0,
     remoteControlSupported: true,
     remoteControlEnabled: false,
   };
+
+  function renderServerDiagnostics(diag) {
+    if (!els.serverDiagnosticsBar || !diag) return;
+    const isLocalHost =
+      location.hostname === 'localhost' ||
+      location.hostname === '127.0.0.1' ||
+      /^192\.168\.|^10\.|^172\.(1[6-9]|2\d|3[01])\./.test(location.hostname);
+    const hasCustomTurn = Boolean(loadCustomTurnConfig().url);
+    const turnReady = Boolean(diag.hasTurn) || hasCustomTurn;
+    const parts = [];
+    let isWarn = false;
+
+    if (diag.persistent) {
+      parts.push('Database: PostgreSQL (Permanent ✓)');
+    } else if (!isLocalHost) {
+      isWarn = true;
+      parts.push('Database: Temporary JSON — set DATABASE_URL on Render or accounts wipe on restart');
+    } else {
+      parts.push('Database: Local JSON');
+    }
+
+    if (turnReady) {
+      parts.push(hasCustomTurn && !diag.hasTurn ? 'NAT Relay: Custom TURN ✓' : 'NAT Relay: TURN Ready ✓');
+    } else {
+      isWarn = true;
+      parts.push('NAT: STUN only (add TURN below if mobile 4G/5G fails)');
+    }
+
+    els.serverDiagnosticsBar.hidden = false;
+    els.serverDiagnosticsBar.className = `diag-bar ${isWarn ? 'warn' : 'ok'}`;
+    els.serverDiagnosticsBar.textContent = parts.join(' • ');
+  }
+
+  async function refreshServerDiagnostics() {
+    try {
+      const res = await fetch('/health');
+      if (!res.ok) return;
+      const data = await res.json();
+      renderServerDiagnostics(data);
+    } catch {}
+  }
+
+  function updateRecordUI(recording) {
+    if (!els.recordBtn) return;
+    els.recordBtn.classList.toggle('recording', recording);
+    els.recordIcon.textContent = recording ? '⏹️' : '⏺️';
+    if (!recording) {
+      els.recordLabel.textContent = 'Record';
+      return;
+    }
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - recordStartedAt) / 1000));
+    const mm = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
+    const ss = String(elapsedSec % 60).padStart(2, '0');
+    els.recordLabel.textContent = `${mm}:${ss}`;
+  }
+
+  function stopRecording() {
+    if (recordTimer) {
+      clearInterval(recordTimer);
+      recordTimer = null;
+    }
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      try { mediaRecorder.stop(); } catch {}
+    } else {
+      mediaRecorder = null;
+      updateRecordUI(false);
+    }
+  }
+
+  function startRecording() {
+    const stream = els.remoteVideo.srcObject;
+    if (!stream || typeof MediaRecorder === 'undefined') {
+      alert('Video stream is not active yet or recording is unsupported in this browser.');
+      return;
+    }
+    const candidates = [
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=h264,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm',
+    ];
+    const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+    recordedChunks = [];
+    try {
+      mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+    } catch {
+      alert('Unable to start recording in this browser.');
+      return;
+    }
+    mediaRecorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data);
+    };
+    mediaRecorder.onstop = () => {
+      if (recordTimer) {
+        clearInterval(recordTimer);
+        recordTimer = null;
+      }
+      if (recordedChunks.length > 0) {
+        const blob = new Blob(recordedChunks, { type: mimeType || 'video/webm' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `pocketcam-${currentRoomId || 'clip'}-${Date.now()}.webm`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 3000);
+      }
+      recordedChunks = [];
+      mediaRecorder = null;
+      updateRecordUI(false);
+    };
+    recordStartedAt = Date.now();
+    mediaRecorder.start(1000);
+    updateRecordUI(true);
+    recordTimer = setInterval(() => updateRecordUI(true), 1000);
+  }
+
+  function updateTalkbackUI(active) {
+    talkbackActive = Boolean(active);
+    if (!els.talkBtn) return;
+    els.talkBtn.classList.toggle('active', talkbackActive);
+    els.talkLabel.textContent = talkbackActive ? 'Talking On' : 'Talk Off';
+  }
 
   // --- Multi-View Grid State ---
   const gridTiles = new Map(); // roomId -> { el, client, isAccountDevice, statusText, ... }
@@ -785,6 +1188,7 @@
       try { msg = JSON.parse(event.data); } catch { return; }
       if (msg.type === 'devices_snapshot') {
         accountDevices = Array.isArray(msg.devices) ? msg.devices : [];
+        if (msg.diagnostics) renderServerDiagnostics(msg.diagnostics);
         renderAccountDevicesList();
         syncAccountGridTiles();
       } else if (msg.type === 'dashboard_auth_error') {
@@ -814,6 +1218,7 @@
         return;
       }
       const data = await res.json();
+      if (data.diagnostics) renderServerDiagnostics(data.diagnostics);
       setAuthSession(authToken, data.user);
     } catch {
       updateAuthUI();
@@ -894,7 +1299,8 @@
     const rot = ((videoRotation % 360) + 360) % 360;
     els.rotateLabel.textContent = `Rotate ${rot}°`;
     els.rotateBtn.classList.toggle('active', rot !== 0);
-    applyElementRotation(els.videoFrame, els.remoteVideo, rot);
+    els.mirrorBtn?.classList.toggle('active', videoMirrored);
+    applyElementRotation(els.videoFrame, els.remoteVideo, rot, videoMirrored);
   }
 
   function isRemoteTouchInteractive() {
@@ -951,6 +1357,30 @@
       }
     }
 
+    if (cameraState.orientationMode && els.orientationSelect) {
+      const hasOrient = Array.from(els.orientationSelect.options).some((o) => o.value === cameraState.orientationMode);
+      if (hasOrient) {
+        els.orientationSelect.value = cameraState.orientationMode;
+      }
+    }
+    if (els.orientationSelect) {
+      els.orientationSelect.disabled = isScreen;
+    }
+
+    const minExp = Number(cameraState.minExposure || 0);
+    const maxExp = Number(cameraState.maxExposure || 0);
+    const curExp = Number(cameraState.exposureIndex || 0);
+    const expSupported = !isScreen && maxExp > minExp;
+    if (els.exposureRow) {
+      els.exposureRow.hidden = !expSupported;
+      if (expSupported) {
+        els.exposureSlider.min = String(minExp);
+        els.exposureSlider.max = String(maxExp);
+        els.exposureSlider.value = String(curExp);
+        els.exposureValue.textContent = curExp > 0 ? `+${curExp}` : String(curExp);
+      }
+    }
+
     const minZ = Number(cameraState.minZoom || 1.0);
     const maxZ = Math.max(minZ + 0.1, Number(cameraState.maxZoom || 4.0));
     const curZ = Number(cameraState.zoomRatio || 1.0);
@@ -988,13 +1418,18 @@
   }
 
   function showConnectHome() {
+    stopRecording();
+    updateTalkbackUI(false);
     stopSingleClient();
     stopAllGridTiles();
+    videoMirrored = false;
     cameraState.source = 'camera';
     cameraState.remoteControlEnabled = false;
     els.remoteTouchDock.hidden = true;
     els.zoomRow.hidden = false;
-    els.videoFrame.classList.remove('touch-active');
+    els.exposureRow.hidden = true;
+    els.videoFrame.classList.remove('touch-active', 'portrait-fit');
+    els.videoFrame.style.aspectRatio = '';
     els.viewerStage.hidden = true;
     els.multiStage.hidden = true;
     els.connectCard.hidden = false;
@@ -1004,9 +1439,11 @@
     els.deviceBadge.hidden = true;
     els.batteryBadge.hidden = true;
     els.viewersBadge.hidden = true;
+    els.iceRouteChip.hidden = true;
     els.telemetryChip.hidden = true;
     els.telemetryChip.textContent = 'HD';
-    els.qualityStatsInline.textContent = 'Auto HD';
+    els.qualityStatsInline.textContent = 'Tap video to focus';
+    els.singleReconnectBtn.hidden = true;
     els.connectBtn.disabled = false;
     setStatus('', 'Remote WebRTC Monitor');
     renderSavedRoomsList();
@@ -1015,6 +1452,8 @@
 
   function connectToRoom(roomId, pin, label = '', useAccountToken = false) {
     clearError();
+    stopRecording();
+    updateTalkbackUI(false);
     stopSingleClient();
     stopAllGridTiles();
 
@@ -1022,6 +1461,11 @@
     currentPin = (pin || '').trim();
     currentLabel = (label || '').trim();
     currentUsesAccount = Boolean(useAccountToken);
+    videoMirrored = false;
+    els.videoFrame.classList.remove('portrait-fit');
+    els.videoFrame.style.aspectRatio = '';
+    els.iceRouteChip.hidden = true;
+    els.singleReconnectBtn.hidden = true;
     els.connectBtn.disabled = true;
     setStatus('connecting', 'Connecting to signaling server...');
 
@@ -1029,6 +1473,7 @@
       roomId: currentRoomId,
       pin: currentPin,
       useAccountToken: currentUsesAccount,
+      autoRetryOffline: false,
       videoEl: els.remoteVideo,
       onAuthError: (msg) => {
         stopSingleClient();
@@ -1055,6 +1500,8 @@
         els.deviceBadge.hidden = false;
         els.deviceBadge.textContent = currentLabel || msg.deviceName || currentRoomId;
         els.waitingBanner.hidden = false;
+        els.waitingSpinner.hidden = false;
+        els.singleReconnectBtn.hidden = true;
         els.waitingText.textContent = 'Waiting for video & audio stream from camera...';
         els.liveChip.classList.remove('is-live');
         els.liveLabel.textContent = 'CONNECTING';
@@ -1064,6 +1511,7 @@
       },
       onLive: () => {
         els.waitingBanner.hidden = true;
+        els.singleReconnectBtn.hidden = true;
         els.liveChip.classList.add('is-live');
         els.liveLabel.textContent = 'LIVE';
         setStatus('live', `Live • ${currentLabel || currentRoomId}`);
@@ -1077,17 +1525,24 @@
           els.telemetryChip.textContent = summary;
           els.qualityStatsInline.textContent = summary;
         }
+        if (st.iceRoute) {
+          els.iceRouteChip.hidden = false;
+          els.iceRouteChip.textContent = st.iceRoute;
+        }
       },
-      onStateMessage: (dotState, text) => {
+      onStateMessage: (dotState, text, showRetry = false) => {
+        if (els.viewerStage.hidden) return;
+        els.waitingBanner.hidden = false;
+        els.waitingSpinner.hidden = dotState === 'error';
+        els.waitingText.textContent = text;
+        els.singleReconnectBtn.hidden = !showRetry;
         if (dotState === 'error') {
-          els.waitingBanner.hidden = false;
-          els.waitingText.textContent = text;
           els.liveChip.classList.remove('is-live');
           els.liveLabel.textContent = 'ERROR';
           setStatus('error', text);
         } else {
-          els.waitingBanner.hidden = false;
-          els.waitingText.textContent = text;
+          els.liveChip.classList.remove('is-live');
+          els.liveLabel.textContent = 'RECONNECTING';
           setStatus('connecting', text);
         }
       },
@@ -1096,11 +1551,14 @@
           els.connectBtn.disabled = false;
           return;
         }
+        stopRecording();
         els.waitingBanner.hidden = false;
+        els.waitingSpinner.hidden = false;
+        els.singleReconnectBtn.hidden = false;
         els.waitingText.textContent = text;
         els.liveChip.classList.remove('is-live');
         els.liveLabel.textContent = 'OFFLINE';
-        setStatus('error', 'Camera offline');
+        setStatus('connecting', 'Reconnecting...');
       },
     });
     singleClient.start();
@@ -1379,6 +1837,7 @@
       roomId: cleanId,
       pin: tilePin,
       useAccountToken,
+      autoRetryOffline: isAccountDevice || Boolean(onlineHint),
       videoEl,
       onJoined: (msg) => {
         statusOverlay.hidden = false;
@@ -1427,10 +1886,10 @@
         tileStats = st;
         refreshTilePill();
       },
-      onStateMessage: (kind, msg) => {
+      onStateMessage: (kind, msg, showRetry = false) => {
         statusOverlay.hidden = false;
         statusText.textContent = msg;
-        retryBtn.hidden = kind !== 'error';
+        retryBtn.hidden = !(showRetry || kind === 'error');
       },
       onOffline: (msg) => {
         startedClient = false;
@@ -1478,8 +1937,7 @@
 
     retryBtn.addEventListener('click', () => {
       startedClient = true;
-      client.stop();
-      client.start();
+      client.reconnectNow();
     });
 
     speakerBtn.addEventListener('click', () => {
@@ -1557,6 +2015,8 @@
     e.preventDefault();
     els.authError.hidden = true;
     els.authSubmitBtn.disabled = true;
+    const prevBtnText = els.authSubmitBtn.textContent;
+    els.authSubmitBtn.textContent = 'Connecting...';
     const username = els.authUsernameInput.value.trim();
     const password = els.authPasswordInput.value;
     const endpoint = isRegisterMode ? '/api/auth/register' : '/api/auth/login';
@@ -1566,21 +2026,57 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password }),
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
       if (!res.ok) {
-        els.authError.textContent = data.error || 'Authentication failed.';
+        const wakeMsg = [502, 503, 504].includes(res.status)
+          ? `Server is waking up (${res.status}). Please retry in a few seconds.`
+          : `Request failed (${res.status}).`;
+        els.authError.textContent = data?.error || wakeMsg;
         els.authError.hidden = false;
-        els.authSubmitBtn.disabled = false;
+        return;
+      }
+      if (!data?.token || !data?.user) {
+        els.authError.textContent = 'Unexpected server response.';
+        els.authError.hidden = false;
         return;
       }
       els.authPasswordInput.value = '';
       setAuthSession(data.token, data.user);
+      refreshServerDiagnostics();
     } catch {
-      els.authError.textContent = 'Network error connecting to server.';
+      els.authError.textContent = 'Network error connecting to server (or server is waking up).';
       els.authError.hidden = false;
     } finally {
       els.authSubmitBtn.disabled = false;
+      els.authSubmitBtn.textContent = prevBtnText;
     }
+  });
+
+  els.turnSettingsForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    saveCustomTurnConfig({
+      url: els.turnUrlInput.value,
+      username: els.turnUserInput.value,
+      credential: els.turnPassInput.value,
+    });
+    refreshServerDiagnostics();
+    if (els.turnSettingsDetails) {
+      els.turnSettingsDetails.open = false;
+    }
+  });
+
+  els.clearTurnBtn?.addEventListener('click', () => {
+    saveCustomTurnConfig(null);
+    els.turnUrlInput.value = '';
+    els.turnUserInput.value = '';
+    els.turnPassInput.value = '';
+    refreshServerDiagnostics();
   });
 
   els.signOutBtn.addEventListener('click', () => {
@@ -1649,6 +2145,21 @@
     updateSpeakerUI();
   });
 
+  els.singleReconnectBtn?.addEventListener('click', () => {
+    singleClient?.reconnectNow();
+  });
+
+  els.talkBtn?.addEventListener('click', async () => {
+    if (!singleClient) return;
+    try {
+      const enabled = await singleClient.setTalkbackEnabled(!talkbackActive);
+      updateTalkbackUI(enabled);
+    } catch (err) {
+      updateTalkbackUI(false);
+      alert(err?.message || 'Unable to access your microphone for Talkback.');
+    }
+  });
+
   els.micBtn.addEventListener('click', () => {
     singleClient?.sendControl({ action: 'set_mic', enabled: !cameraState.micEnabled });
   });
@@ -1667,6 +2178,19 @@
     applyVideoRotation();
   });
 
+  els.mirrorBtn?.addEventListener('click', () => {
+    videoMirrored = !videoMirrored;
+    applyVideoRotation();
+  });
+
+  els.recordBtn?.addEventListener('click', () => {
+    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      stopRecording();
+    } else {
+      startRecording();
+    }
+  });
+
   if (typeof ResizeObserver !== 'undefined') {
     new ResizeObserver(() => applyVideoRotation()).observe(els.videoFrame);
   }
@@ -1682,10 +2206,25 @@
     }, 45);
   });
 
+  els.exposureSlider?.addEventListener('input', () => {
+    const index = Number(els.exposureSlider.value);
+    els.exposureValue.textContent = index > 0 ? `+${index}` : String(index);
+    clearTimeout(exposureDebounceTimer);
+    exposureDebounceTimer = setTimeout(() => {
+      singleClient?.sendControl({ action: 'set_exposure', index });
+    }, 60);
+  });
+
   els.qualitySelect?.addEventListener('change', () => {
     const quality = els.qualitySelect.value;
     if (!quality) return;
     singleClient?.sendControl({ action: 'set_quality', quality });
+  });
+
+  els.orientationSelect?.addEventListener('change', () => {
+    const mode = els.orientationSelect.value;
+    if (!mode) return;
+    singleClient?.sendControl({ action: 'set_orientation', mode });
   });
 
   els.gridQualitySelect?.addEventListener('change', () => {
@@ -1764,7 +2303,9 @@
   }
 
   els.videoFrame.addEventListener('pointerdown', (e) => {
-    if (!isRemoteTouchInteractive()) return;
+    const touchActive = isRemoteTouchInteractive();
+    const canTapFocus = cameraState.source === 'camera';
+    if (!touchActive && !canTapFocus) return;
     if (e.target.closest('button')) return;
     if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
     const mapped = mapClientPointToNormalized(e.clientX, e.clientY);
@@ -1779,29 +2320,34 @@
   });
 
   els.videoFrame.addEventListener('pointerup', (e) => {
-    if (!pointerStart || !isRemoteTouchInteractive()) {
-      pointerStart = null;
+    if (!pointerStart) {
       return;
     }
     const start = pointerStart;
     pointerStart = null;
-
     const distPx = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
-    if (distPx < 12) {
+
+    if (isRemoteTouchInteractive()) {
+      if (distPx < 12) {
+        showTapRipple(start.clientX, start.clientY);
+        singleClient?.sendControl({ action: 'touch_tap', nx: start.nx, ny: start.ny });
+      } else {
+        const endMapped = mapClientPointToNormalized(e.clientX, e.clientY);
+        if (!endMapped) return;
+        const durationMs = Math.max(120, Math.min(900, Date.now() - start.ts));
+        singleClient?.sendControl({
+          action: 'touch_swipe',
+          x1: start.nx,
+          y1: start.ny,
+          x2: endMapped.nx,
+          y2: endMapped.ny,
+          durationMs,
+        });
+      }
+    } else if (cameraState.source === 'camera' && distPx < 12) {
+      const nx = videoMirrored ? 1 - start.nx : start.nx;
       showTapRipple(start.clientX, start.clientY);
-      singleClient?.sendControl({ action: 'touch_tap', nx: start.nx, ny: start.ny });
-    } else {
-      const endMapped = mapClientPointToNormalized(e.clientX, e.clientY);
-      if (!endMapped) return;
-      const durationMs = Math.max(120, Math.min(900, Date.now() - start.ts));
-      singleClient?.sendControl({
-        action: 'touch_swipe',
-        x1: start.nx,
-        y1: start.ny,
-        x2: endMapped.nx,
-        y2: endMapped.ny,
-        durationMs,
-      });
+      singleClient?.sendControl({ action: 'tap_focus', nx, ny: start.ny });
     }
   });
 
@@ -1854,7 +2400,12 @@
   });
 
   // Boot UI
+  const savedTurnCfg = loadCustomTurnConfig();
+  if (els.turnUrlInput) els.turnUrlInput.value = savedTurnCfg.url;
+  if (els.turnUserInput) els.turnUserInput.value = savedTurnCfg.username;
+  if (els.turnPassInput) els.turnPassInput.value = savedTurnCfg.credential;
   renderSavedRoomsList();
+  refreshServerDiagnostics();
   verifySavedAuthOnLoad();
 
   const match = location.pathname.match(/^\/watch\/([a-zA-Z0-9_-]{3,48})$/);

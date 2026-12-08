@@ -54,7 +54,7 @@ function normalizeIceUrl(rawUrl, defaultScheme) {
 function buildIceServers() {
   const stunRaw =
     process.env.STUN_URLS ||
-    'stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302';
+    'stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302,stun:stun.cloudflare.com:3478';
   const stunUrls = stunRaw
     .split(/[\s,]+/)
     .map((s) => normalizeIceUrl(s, 'stun'))
@@ -84,6 +84,69 @@ function buildIceServers() {
   }
 
   return iceServers;
+}
+
+let cachedMeteredTurn = { expiresAt: 0, servers: [] };
+
+async function fetchDynamicTurnServers() {
+  const explicitUrl = (process.env.METERED_TURN_URL || '').trim();
+  const appName = (process.env.METERED_APP_NAME || '').trim();
+  const apiKey = (process.env.METERED_API_KEY || '').trim();
+  const targetUrl = explicitUrl || (appName && apiKey ? `https://${appName}.metered.live/api/v1/turn/credentials?apiKey=${encodeURIComponent(apiKey)}` : '');
+  if (!targetUrl) return [];
+
+  if (Date.now() < cachedMeteredTurn.expiresAt && cachedMeteredTurn.servers.length > 0) {
+    return cachedMeteredTurn.servers;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+  try {
+    const res = await fetch(targetUrl, { signal: controller.signal });
+    if (!res.ok) return cachedMeteredTurn.servers;
+    const list = await res.json();
+    if (!Array.isArray(list)) return [];
+    const normalized = list
+      .filter((entry) => entry && entry.urls)
+      .map((entry) => {
+        const item = { urls: entry.urls };
+        if (entry.username) item.username = entry.username;
+        if (entry.credential) item.credential = entry.credential;
+        return item;
+      });
+    cachedMeteredTurn = {
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      servers: normalized,
+    };
+    return normalized;
+  } catch {
+    return cachedMeteredTurn.servers;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function buildIceServersAsync() {
+  const base = buildIceServers();
+  const dynamicTurn = await fetchDynamicTurnServers();
+  return dynamicTurn.length > 0 ? [...base, ...dynamicTurn] : base;
+}
+
+function hasTurnServer(iceServers) {
+  return iceServers.some((srv) => {
+    const urls = Array.isArray(srv.urls) ? srv.urls : [srv.urls];
+    return urls.some((u) => /^turns?:/i.test(String(u || '')));
+  });
+}
+
+function getDiagnostics(iceServers) {
+  return {
+    storageMode,
+    persistent: storageMode === 'postgres',
+    hasTurn: hasTurnServer(iceServers),
+    activeRooms: rooms.size,
+    uptimeSeconds: Math.floor(process.uptime()),
+  };
 }
 
 function hashesEqual(a, b) {
@@ -189,6 +252,15 @@ async function getMergedDevicesForUser(userId) {
       torchEnabled: Boolean(st.torchEnabled),
       hasFlash: Boolean(st.hasFlash),
       micEnabled: st.micEnabled !== false,
+      quality: st.quality || 'fhd_1080',
+      exposure:
+        typeof st.exposureIndex === 'number'
+          ? st.exposureIndex
+          : typeof st.exposure === 'number'
+            ? st.exposure
+            : 0,
+      orientationMode: st.orientationMode || 'auto',
+      talkbackSupported: Boolean(st.talkbackSupported),
       batteryLevel: typeof st.batteryLevel === 'number' ? st.batteryLevel : -1,
       isCharging: Boolean(st.isCharging),
       viewerCount: online ? activeRoom.viewers.size : 0,
@@ -201,9 +273,13 @@ async function notifyUserDashboards(userId) {
   if (!userId) return;
   const subs = dashboardSockets.get(userId);
   if (!subs || subs.size === 0) return;
-  const devices = await getMergedDevicesForUser(userId);
+  const [devices, iceServers] = await Promise.all([
+    getMergedDevicesForUser(userId),
+    buildIceServersAsync(),
+  ]);
+  const diagnostics = getDiagnostics(iceServers);
   for (const ws of subs) {
-    safeSend(ws, { type: 'devices_snapshot', devices });
+    safeSend(ws, { type: 'devices_snapshot', devices, diagnostics });
   }
 }
 
@@ -234,14 +310,21 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-app.get('/api/auth/me', requireAuth, (req, res) => {
-  res.json({ user: { id: req.user.id, username: req.user.username } });
+app.get('/api/auth/me', requireAuth, async (req, res) => {
+  const iceServers = await buildIceServersAsync();
+  res.json({
+    user: { id: req.user.id, username: req.user.username },
+    diagnostics: getDiagnostics(iceServers),
+  });
 });
 
 app.get('/api/devices', requireAuth, async (req, res) => {
   try {
-    const devices = await getMergedDevicesForUser(req.user.id);
-    res.json({ devices });
+    const [devices, iceServers] = await Promise.all([
+      getMergedDevicesForUser(req.user.id),
+      buildIceServersAsync(),
+    ]);
+    res.json({ devices, diagnostics: getDiagnostics(iceServers) });
   } catch {
     res.status(500).json({ error: 'Failed to load devices.' });
   }
@@ -270,17 +353,21 @@ app.delete('/api/devices/:deviceId', requireAuth, async (req, res) => {
   }
 });
 
-app.get('/health', (_req, res) => {
+app.get('/health', async (_req, res) => {
+  const iceServers = await buildIceServersAsync();
   res.json({
     ok: true,
     storage: storageMode,
+    persistent: storageMode === 'postgres',
+    hasTurn: hasTurnServer(iceServers),
     activeRooms: rooms.size,
     uptimeSeconds: Math.floor(process.uptime()),
   });
 });
 
-app.get('/api/ice-config', (_req, res) => {
-  res.json({ iceServers: buildIceServers() });
+app.get('/api/ice-config', async (_req, res) => {
+  const iceServers = await buildIceServersAsync();
+  res.json({ iceServers, hasTurn: hasTurnServer(iceServers) });
 });
 
 app.get(['/', '/watch', '/watch/:roomId'], (_req, res) => {
@@ -473,13 +560,15 @@ async function handleRegisterCamera(ws, msg) {
   rooms.set(roomId, room);
   ws._meta = { role: 'camera', roomId, ip: ws._meta?.ip || 'unknown' };
 
+  const iceServers = await buildIceServersAsync();
+
   safeSend(ws, {
     type: 'registered',
     roomId,
     hasPin: pinHash.length > 0,
     ownerUsername: ownerUser ? ownerUser.username : null,
     viewerCount: viewers.size,
-    iceServers: buildIceServers(),
+    iceServers,
   });
 
   for (const [viewerId] of viewers.entries()) {
@@ -517,8 +606,15 @@ async function handleSubscribeDashboard(ws, msg) {
   }
   subs.add(ws);
 
-  const devices = await getMergedDevicesForUser(user.id);
-  safeSend(ws, { type: 'devices_snapshot', devices });
+  const [devices, iceServers] = await Promise.all([
+    getMergedDevicesForUser(user.id),
+    buildIceServersAsync(),
+  ]);
+  safeSend(ws, {
+    type: 'devices_snapshot',
+    devices,
+    diagnostics: getDiagnostics(iceServers),
+  });
 }
 
 async function handleJoinViewer(ws, msg) {
@@ -600,13 +696,16 @@ async function handleJoinViewer(ws, msg) {
   room.viewers.set(viewerId, ws);
   ws._meta = { role: 'viewer', roomId, viewerId, ip: clientIp };
 
+  const iceServers = await buildIceServersAsync();
+
   safeSend(ws, {
     type: 'joined',
     roomId,
     viewerId,
     deviceName: room.deviceName,
     hasPin: room.pinHash.length > 0,
-    iceServers: buildIceServers(),
+    iceServers,
+    latestStatus: room.latestStatus || null,
   });
 
   safeSend(room.cameraWs, {

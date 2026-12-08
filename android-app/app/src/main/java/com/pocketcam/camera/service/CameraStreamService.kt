@@ -25,6 +25,7 @@ import com.pocketcam.camera.MainActivity
 import com.pocketcam.camera.R
 import com.pocketcam.camera.model.CameraLens
 import com.pocketcam.camera.model.ConnectionStatus
+import com.pocketcam.camera.model.OrientationMode
 import com.pocketcam.camera.model.StreamSource
 import com.pocketcam.camera.model.StreamState
 import com.pocketcam.camera.model.VideoQualityPreset
@@ -218,6 +219,7 @@ class CameraStreamService : LifecycleService() {
         }
 
         val initialQuality = Prefs.getVideoQuality(applicationContext)
+        val initialOrientation = Prefs.getOrientationMode(applicationContext)
         _state.update {
             it.copy(
                 status = ConnectionStatus.CONNECTING,
@@ -227,6 +229,9 @@ class CameraStreamService : LifecycleService() {
                 viewerUrl = viewerUrl,
                 pinEnabled = pinEnabled,
                 videoQuality = initialQuality,
+                orientationMode = initialOrientation,
+                exposureIndex = 0,
+                talkbackActive = false,
                 remoteControlEnabled = RemoteTouchBridge.isActive(),
                 viewerCount = 0,
                 errorMessage = null
@@ -255,7 +260,12 @@ class CameraStreamService : LifecycleService() {
                     minZoom: Float,
                     maxZoom: Float,
                     micEnabled: Boolean,
-                    videoQuality: VideoQualityPreset
+                    videoQuality: VideoQualityPreset,
+                    orientationMode: OrientationMode,
+                    exposureIndex: Int,
+                    minExposure: Int,
+                    maxExposure: Int,
+                    talkbackActive: Boolean
                 ) {
                     _state.update {
                         it.copy(
@@ -267,7 +277,12 @@ class CameraStreamService : LifecycleService() {
                             minZoom = minZoom,
                             maxZoom = maxZoom,
                             micEnabled = micEnabled,
-                            videoQuality = videoQuality
+                            videoQuality = videoQuality,
+                            orientationMode = orientationMode,
+                            exposureIndex = exposureIndex,
+                            minExposure = minExposure,
+                            maxExposure = maxExposure,
+                            talkbackActive = talkbackActive
                         )
                     }
                     val st = _state.value
@@ -302,7 +317,12 @@ class CameraStreamService : LifecycleService() {
             }
         )
         webRtcManager = manager
-        manager.startCapture(initialSource, projectionData, initialQuality)
+        manager.setCustomTurnServer(
+            Prefs.getCustomTurnUrl(applicationContext),
+            Prefs.getCustomTurnUsername(applicationContext),
+            Prefs.getCustomTurnPassword(applicationContext)
+        )
+        manager.startCapture(initialSource, projectionData, initialQuality, initialOrientation)
         pendingRenderer?.let { renderer ->
             manager.attachLocalRenderer(renderer)
         }
@@ -406,6 +426,29 @@ class CameraStreamService : LifecycleService() {
                 val preset = VideoQualityPreset.fromId(command.optString("quality"))
                 setVideoQuality(preset)
             }
+            "set_orientation" -> {
+                val mode = OrientationMode.fromId(command.optString("mode"))
+                setOrientationMode(mode)
+            }
+            "set_exposure" -> {
+                val idx = command.optInt("index", 0)
+                webRtcManager?.setExposureIndex(idx)
+            }
+            "tap_focus" -> {
+                val nx = command.optDouble("nx", 0.5).toFloat()
+                val ny = command.optDouble("ny", 0.5).toFloat()
+                if (nx in 0f..1f && ny in 0f..1f) {
+                    webRtcManager?.tapFocus(nx, ny)
+                }
+            }
+            "set_talkback" -> {
+                val enabled = command.optBoolean("enabled", false)
+                webRtcManager?.setViewerTalkback(viewerId, enabled)
+            }
+            "renegotiate" -> {
+                val iceRestart = command.optBoolean("iceRestart", false)
+                webRtcManager?.renegotiateForViewer(viewerId, iceRestart)
+            }
             "request_status" -> sendStatusToViewer(viewerId)
             "touch_tap" -> {
                 if (_state.value.source == StreamSource.SCREEN) {
@@ -459,6 +502,12 @@ class CameraStreamService : LifecycleService() {
             .put("maxZoom", st.maxZoom.toDouble())
             .put("micEnabled", st.micEnabled)
             .put("quality", st.videoQuality.id)
+            .put("orientationMode", st.orientationMode.id)
+            .put("exposureIndex", st.exposureIndex)
+            .put("minExposure", st.minExposure)
+            .put("maxExposure", st.maxExposure)
+            .put("talkbackActive", st.talkbackActive)
+            .put("talkbackSupported", true)
             .put("remoteControlSupported", RemoteTouchBridge.isSupported())
             .put("remoteControlEnabled", remoteActive)
             .put("batteryLevel", st.batteryLevel)
@@ -511,6 +560,12 @@ class CameraStreamService : LifecycleService() {
         Prefs.setVideoQuality(applicationContext, preset)
         _state.update { it.copy(videoQuality = preset) }
         webRtcManager?.setVideoQuality(preset)
+    }
+
+    fun setOrientationMode(mode: OrientationMode) {
+        Prefs.setOrientationMode(applicationContext, mode)
+        _state.update { it.copy(orientationMode = mode) }
+        webRtcManager?.setOrientationMode(mode)
     }
 
     fun stopStreaming(preserveError: Boolean = false) {

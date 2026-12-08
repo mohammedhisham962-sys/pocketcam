@@ -34,7 +34,7 @@ class SignalingClient(
 
     private val client = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
-        .connectTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
@@ -51,11 +51,13 @@ class SignalingClient(
 
     fun connect() {
         stopped = false
-        scheduler.execute { openSocket() }
+        if (!scheduler.isShutdown) {
+            scheduler.execute { openSocket() }
+        }
     }
 
     fun reconnectNow() {
-        if (stopped || connected) return
+        if (stopped || connected || scheduler.isShutdown) return
         scheduler.execute {
             if (!stopped && !connected) {
                 reconnectFuture?.cancel(false)
@@ -173,7 +175,9 @@ class SignalingClient(
         val delayMs = min(10_000L, 1_500L * (1L shl min(reconnectAttempt, 3)))
         reconnectAttempt++
         reconnectFuture?.cancel(false)
-        reconnectFuture = scheduler.schedule({ openSocket() }, delayMs, TimeUnit.MILLISECONDS)
+        if (!scheduler.isShutdown) {
+            reconnectFuture = scheduler.schedule({ openSocket() }, delayMs, TimeUnit.MILLISECONDS)
+        }
     }
 
     fun sendSignal(targetId: String, payload: JSONObject) {
@@ -196,7 +200,10 @@ class SignalingClient(
     }
 
     private fun sendJson(obj: JSONObject) {
-        webSocket?.send(obj.toString())
+        try {
+            webSocket?.send(obj.toString())
+        } catch (_: Exception) {
+        }
     }
 
     fun close() {

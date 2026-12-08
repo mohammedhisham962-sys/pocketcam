@@ -29,6 +29,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.pocketcam.camera.databinding.ActivityMainBinding
 import com.pocketcam.camera.model.CameraLens
 import com.pocketcam.camera.model.ConnectionStatus
+import com.pocketcam.camera.model.OrientationMode
 import com.pocketcam.camera.model.StreamSource
 import com.pocketcam.camera.model.StreamState
 import com.pocketcam.camera.model.VideoQualityPreset
@@ -56,6 +57,7 @@ class MainActivity : AppCompatActivity() {
 
     private var selectedSource: StreamSource = StreamSource.CAMERA
     private var selectedQuality: VideoQualityPreset = VideoQualityPreset.FHD_1080
+    private var selectedOrientation: OrientationMode = OrientationMode.AUTO
     private var pendingActionSource: StreamSource = StreamSource.CAMERA
     private var pendingSwitchWhileLive = false
     private var autoStartAttempted = false
@@ -163,12 +165,25 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        persistEditableInputs()
         streamService?.detachLocalRenderer(binding.localSurfaceView)
         if (bound) {
             unbindService(serviceConnection)
             bound = false
         }
         stateJob?.cancel()
+    }
+
+    private fun persistEditableInputs() {
+        val label = binding.etDeviceName.text?.toString()?.trim().orEmpty()
+        if (label.isNotBlank()) {
+            Prefs.setDeviceLabel(this, label)
+        }
+        val turnEnabled = binding.switchCustomTurn.isChecked
+        val turnUrl = if (turnEnabled) binding.etCustomTurnUrl.text?.toString().orEmpty() else ""
+        val turnUser = if (turnEnabled) binding.etCustomTurnUser.text?.toString().orEmpty() else ""
+        val turnPass = if (turnEnabled) binding.etCustomTurnPass.text?.toString().orEmpty() else ""
+        Prefs.setCustomTurnConfig(this, turnUrl, turnUser, turnPass)
     }
 
     override fun onDestroy() {
@@ -187,7 +202,16 @@ class MainActivity : AppCompatActivity() {
         binding.etDeviceName.setText(Prefs.getDeviceLabel(this))
         binding.switchAutoStart.isChecked = Prefs.isAutoStartEnabled(this)
         selectedQuality = Prefs.getVideoQuality(this)
+        selectedOrientation = Prefs.getOrientationMode(this)
         updateQualityButtonsUI()
+        updateOrientationButtonsUI()
+
+        val savedTurnUrl = Prefs.getCustomTurnUrl(this)
+        binding.switchCustomTurn.isChecked = savedTurnUrl.isNotBlank()
+        binding.customTurnBox.visibility = if (savedTurnUrl.isNotBlank()) View.VISIBLE else View.GONE
+        binding.etCustomTurnUrl.setText(savedTurnUrl)
+        binding.etCustomTurnUser.setText(Prefs.getCustomTurnUsername(this))
+        binding.etCustomTurnPass.setText(Prefs.getCustomTurnPassword(this))
 
         val pinEnabled = Prefs.isPinEnabled(this)
         binding.switchPinEnabled.isChecked = pinEnabled
@@ -258,6 +282,29 @@ class MainActivity : AppCompatActivity() {
                 if (isStreamActive()) {
                     streamService?.setVideoQuality(preset)
                 }
+            }
+        }
+
+        val orientationButtons = listOf(
+            binding.btnOrientAuto to OrientationMode.AUTO,
+            binding.btnOrientPortrait to OrientationMode.PORTRAIT,
+            binding.btnOrientLandscape to OrientationMode.LANDSCAPE
+        )
+        for ((btn, mode) in orientationButtons) {
+            btn.setOnClickListener {
+                selectedOrientation = mode
+                Prefs.setOrientationMode(this, mode)
+                updateOrientationButtonsUI()
+                if (isStreamActive()) {
+                    streamService?.setOrientationMode(mode)
+                }
+            }
+        }
+
+        binding.switchCustomTurn.setOnCheckedChangeListener { _, isChecked ->
+            binding.customTurnBox.visibility = if (isChecked) View.VISIBLE else View.GONE
+            if (!isChecked) {
+                Prefs.setCustomTurnConfig(this, "", "", "")
             }
         }
 
@@ -334,23 +381,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateQualityButtonsUI() {
-        val pairs = listOf(
-            binding.btnQualityFhd to VideoQualityPreset.FHD_1080,
-            binding.btnQualityHd to VideoQualityPreset.HD_720,
-            binding.btnQualitySmooth60 to VideoQualityPreset.SMOOTH_60,
-            binding.btnQualitySaver to VideoQualityPreset.SAVER_480
-        )
-        for ((btn, preset) in pairs) {
-            val active = preset == selectedQuality
+    private fun <T> highlightSelectedButton(
+        pairs: List<Pair<com.google.android.material.button.MaterialButton, T>>,
+        activeValue: T
+    ) {
+        for ((btn, value) in pairs) {
             btn.backgroundTintList = ContextCompat.getColorStateList(
                 this,
-                if (active) R.color.accent_blue else android.R.color.transparent
+                if (value == activeValue) R.color.accent_blue else android.R.color.transparent
             )
         }
+    }
+
+    private fun updateQualityButtonsUI() {
+        highlightSelectedButton(
+            listOf(
+                binding.btnQualityFhd to VideoQualityPreset.FHD_1080,
+                binding.btnQualityHd to VideoQualityPreset.HD_720,
+                binding.btnQualitySmooth60 to VideoQualityPreset.SMOOTH_60,
+                binding.btnQualitySaver to VideoQualityPreset.SAVER_480
+            ),
+            selectedQuality
+        )
         val mbps = selectedQuality.maxBitrateBps / 1_000_000.0
         binding.tvQualitySummary.text =
             "${selectedQuality.targetWidth}x${selectedQuality.targetHeight} • ${selectedQuality.targetFps}fps • up to ${"%.1f".format(mbps)} Mbps • H.264/VP9 + HD Voice"
+    }
+
+    private fun updateOrientationButtonsUI() {
+        highlightSelectedButton(
+            listOf(
+                binding.btnOrientAuto to OrientationMode.AUTO,
+                binding.btnOrientPortrait to OrientationMode.PORTRAIT,
+                binding.btnOrientLandscape to OrientationMode.LANDSCAPE
+            ),
+            selectedOrientation
+        )
     }
 
     private fun hasPermission(permission: String): Boolean =
@@ -390,6 +456,7 @@ class MainActivity : AppCompatActivity() {
         Prefs.setRoomId(this, roomId)
         Prefs.setPinEnabled(this, pinEnabled)
         if (pin.isNotEmpty()) Prefs.setPin(this, pin)
+        persistEditableInputs()
         return true
     }
 
@@ -504,6 +571,10 @@ class MainActivity : AppCompatActivity() {
                 selectedQuality = state.videoQuality
                 updateQualityButtonsUI()
             }
+            if (selectedOrientation != state.orientationMode) {
+                selectedOrientation = state.orientationMode
+                updateOrientationButtonsUI()
+            }
             updateSourceButtonsUI()
             if (isScreen) {
                 service.detachLocalRenderer(binding.localSurfaceView)
@@ -551,7 +622,7 @@ class MainActivity : AppCompatActivity() {
             isScreen -> "SCREEN SHARE"
             state.lens == CameraLens.BACK -> "BACK LENS"
             else -> "FRONT LENS"
-        }
+        } + if (state.talkbackActive) " • TALKBACK" else ""
         binding.tvViewerCountBadge.text = "${state.viewerCount} watching"
         binding.tvBlackoutStatus.text = "Live • ${state.roomId} • ${state.viewerCount} watching"
 
@@ -570,6 +641,10 @@ class MainActivity : AppCompatActivity() {
         binding.etPin.isEnabled = !isActive
         binding.etDeviceName.isEnabled = !isActive
         binding.btnSignOut.isEnabled = !isActive
+        binding.switchCustomTurn.isEnabled = !isActive
+        binding.etCustomTurnUrl.isEnabled = !isActive
+        binding.etCustomTurnUser.isEnabled = !isActive
+        binding.etCustomTurnPass.isEnabled = !isActive
 
         if (!state.errorMessage.isNullOrBlank()) {
             binding.tvErrorBanner.text = state.errorMessage
@@ -694,15 +769,18 @@ class MainActivity : AppCompatActivity() {
         Prefs.setServerUrl(this, rawServer)
         binding.btnAuthSignIn.isEnabled = false
         binding.btnAuthRegister.isEnabled = false
+        binding.btnAuthSignIn.text = "Please wait..."
 
         AuthClient.authenticate(rawServer, username, password, register) { token, cleanUser, err ->
             binding.btnAuthSignIn.isEnabled = true
             binding.btnAuthRegister.isEnabled = true
+            binding.btnAuthSignIn.text = "Sign In"
             if (err != null || token.isNullOrBlank() || cleanUser.isNullOrBlank()) {
                 Toast.makeText(this, err ?: "Authentication failed", Toast.LENGTH_LONG).show()
                 return@authenticate
             }
             Prefs.saveAuthSession(this, token, cleanUser)
+            binding.etRoomId.setText(Prefs.getOrCreateRoomId(this))
             binding.etAuthPassword.setText("")
             refreshAccountUI()
             Toast.makeText(

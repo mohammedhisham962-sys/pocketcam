@@ -163,6 +163,34 @@
             <div class="saved-rooms-list" id="savedRoomsList"></div>
           </div>
         </div>
+
+        <!-- Server Persistence & Custom TURN Relay Diagnostics -->
+        <div class="diag-section">
+          <div class="diag-bar" id="serverDiagnosticsBar" hidden></div>
+          <details class="turn-settings" id="turnSettingsDetails">
+            <summary>Network &amp; Custom TURN Relay (Fixes strict 4G/5G NAT)</summary>
+            <form class="turn-form" id="turnSettingsForm">
+              <label class="field">
+                <span>TURN Server URL <small class="muted">(optional, e.g. turn:global.relay.metered.ca:80)</small></span>
+                <input id="turnUrlInput" type="text" placeholder="turn:..." autocomplete="off" />
+              </label>
+              <div class="turn-cred-row">
+                <label class="field">
+                  <span>Username</span>
+                  <input id="turnUserInput" type="text" placeholder="Optional" autocomplete="off" />
+                </label>
+                <label class="field">
+                  <span>Password / Credential</span>
+                  <input id="turnPassInput" type="password" placeholder="Optional" autocomplete="off" />
+                </label>
+              </div>
+              <div class="turn-actions">
+                <button type="submit" class="btn-send">Save TURN</button>
+                <button type="button" class="btn-ghost" id="clearTurnBtn">Clear</button>
+              </div>
+            </form>
+          </details>
+        </div>
       </section>
 
       <!-- Single Live Stream Stage -->
@@ -176,14 +204,16 @@
               <span id="liveLabel">CONNECTING</span>
             </div>
             <div class="overlay-chips">
+              <div class="lens-chip" id="iceRouteChip" hidden>Route</div>
               <div class="lens-chip" id="telemetryChip" hidden>HD</div>
               <div class="lens-chip" id="lensChip">Back Camera</div>
             </div>
           </div>
 
           <div class="video-center-banner" id="waitingBanner">
-            <div class="spinner"></div>
+            <div class="spinner" id="waitingSpinner"></div>
             <p id="waitingText">Establishing encrypted WebRTC video &amp; audio...</p>
+            <button type="button" class="btn-send" id="singleReconnectBtn" hidden>Reconnect Now</button>
           </div>
 
           <div class="touch-ripple" id="touchRipple" hidden></div>
@@ -199,6 +229,11 @@
             <button class="ctrl-btn" id="speakerBtn" title="Mute/Unmute Speaker">
               <span class="ctrl-icon" id="speakerIcon">🔇</span>
               <span class="ctrl-label" id="speakerLabel">Speaker Off</span>
+            </button>
+
+            <button class="ctrl-btn" id="talkBtn" title="Speak through Phone Speaker (2-Way Talkback)">
+              <span class="ctrl-icon" id="talkIcon">🗣️</span>
+              <span class="ctrl-label" id="talkLabel">Talk Off</span>
             </button>
 
             <button class="ctrl-btn" id="micBtn" title="Toggle Camera Microphone">
@@ -221,9 +256,19 @@
               <span class="ctrl-label" id="rotateLabel">Rotate 0°</span>
             </button>
 
+            <button class="ctrl-btn" id="mirrorBtn" title="Mirror Video Horizontally">
+              <span class="ctrl-icon">↔️</span>
+              <span class="ctrl-label">Mirror</span>
+            </button>
+
             <button class="ctrl-btn" id="snapshotBtn" title="Save Snapshot">
               <span class="ctrl-icon">📸</span>
               <span class="ctrl-label">Snapshot</span>
+            </button>
+
+            <button class="ctrl-btn" id="recordBtn" title="Record Video Clip in Browser">
+              <span class="ctrl-icon" id="recordIcon">⏺️</span>
+              <span class="ctrl-label" id="recordLabel">Record</span>
             </button>
 
             <button class="ctrl-btn" id="fullscreenBtn" title="Toggle Fullscreen">
@@ -245,6 +290,19 @@
             <span class="zoom-value" id="zoomValue">1.0x</span>
           </div>
 
+          <div class="zoom-row" id="exposureRow" hidden>
+            <span class="zoom-caption">Bright</span>
+            <input
+              id="exposureSlider"
+              type="range"
+              min="-6"
+              max="6"
+              step="1"
+              value="0"
+            />
+            <span class="zoom-value" id="exposureValue">0</span>
+          </div>
+
           <div class="quality-row">
             <span class="zoom-caption">Quality</span>
             <select id="qualitySelect" class="quality-select" title="Adjust live video resolution &amp; bitrate">
@@ -253,7 +311,12 @@
               <option value="smooth_60">Smooth 60fps • 720p (up to 4.2 Mbps)</option>
               <option value="saver_480">Data Saver • 480p (up to 950 kbps)</option>
             </select>
-            <span class="quality-stats-inline" id="qualityStatsInline">Auto HD</span>
+            <select id="orientationSelect" class="quality-select compact" title="Camera orientation lock">
+              <option value="auto">Orient: Auto</option>
+              <option value="portrait">Orient: Portrait</option>
+              <option value="landscape">Orient: Landscape</option>
+            </select>
+            <span class="quality-stats-inline" id="qualityStatsInline">Tap video to focus</span>
           </div>
 
           <div class="remote-touch-dock" id="remoteTouchDock" hidden>
